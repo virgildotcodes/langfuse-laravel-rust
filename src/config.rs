@@ -98,7 +98,9 @@ impl FromStr for TraceLink {
 /// How span exports are compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
+    /// Gzip every export, as `LANGFUSE_OTEL_COMPRESSION=gzip` does by default.
     Gzip,
+    /// Send exports uncompressed, with `LANGFUSE_OTEL_COMPRESSION=none`.
     None,
 }
 

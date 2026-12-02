@@ -24,10 +24,12 @@ pub struct RecordedObservation {
 }
 
 impl RecordedObservation {
+    /// The observation's name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// The observation's type.
     pub fn kind(&self) -> Kind {
         self.kind
     }
@@ -47,10 +49,12 @@ impl RecordedObservation {
         self.parent_id.as_deref()
     }
 
+    /// What the observed work started from.
     pub fn input(&self) -> Option<&Value> {
         self.input.as_ref()
     }
 
+    /// What the observed work produced.
     pub fn output(&self) -> Option<&Value> {
         self.output.as_ref()
     }
@@ -65,10 +69,12 @@ impl RecordedObservation {
         self.metadata.get(key).map(String::as_str)
     }
 
+    /// The user its trace is for.
     pub fn user_id(&self) -> Option<&str> {
         self.user_id.as_deref()
     }
 
+    /// The session its trace belongs to.
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }

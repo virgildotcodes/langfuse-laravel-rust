@@ -6,15 +6,25 @@ pub enum Generation {}
 /// The Langfuse observation types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
+    /// A unit of work, from [`Langfuse::span`](crate::Langfuse::span).
     Span,
+    /// A call to a language model, from [`Langfuse::generation`](crate::Langfuse::generation).
     Generation,
+    /// Something that happened at one instant, from [`Langfuse::event`](crate::Langfuse::event).
     Event,
+    /// A call to an embedding model, from [`Langfuse::embedding`](crate::Langfuse::embedding).
     Embedding,
+    /// An agent deciding which steps to take, from [`Langfuse::agent`](crate::Langfuse::agent).
     Agent,
+    /// A tool call, from [`Langfuse::tool`](crate::Langfuse::tool).
     Tool,
+    /// A chain of steps that pass their results along, from [`Langfuse::chain`](crate::Langfuse::chain).
     Chain,
+    /// Retrieving context, from [`Langfuse::retriever`](crate::Langfuse::retriever).
     Retriever,
+    /// A check against harmful input or output, from [`Langfuse::guardrail`](crate::Langfuse::guardrail).
     Guardrail,
+    /// Judging another observation's output, from [`Langfuse::evaluator`](crate::Langfuse::evaluator).
     Evaluator,
 }
 

@@ -156,18 +156,27 @@ impl ChatPrompt {
 /// in when the prompt is compiled, such as the conversation so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEntry {
+    /// A message, whose `{{variables}}` are filled in when the prompt is compiled.
     Message(ChatMessage),
-    Placeholder { name: String },
+    /// A placeholder for the messages given for `name` when the prompt is compiled with
+    /// [`ChatPrompt::compile_with_placeholders`].
+    Placeholder {
+        /// The name the messages are given for, such as `history`.
+        name: String,
+    },
 }
 
 /// A chat message, such as `ChatMessage::new("user", "Where is my refund?")`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
+    /// Who the message is from, such as `system`, `user` or `assistant`.
     pub role: String,
+    /// The message's text.
     pub content: String,
 }
 
 impl ChatMessage {
+    /// A message from `role` with the text `content`.
     pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             role: role.into(),

@@ -13,7 +13,12 @@ pub enum Error {
 
     /// Langfuse has no version of the prompt `name` matching `selection`.
     #[error("Langfuse has no prompt `{name}` {selection}")]
-    PromptNotFound { name: String, selection: PromptSelection },
+    PromptNotFound {
+        /// The prompt's name, including any folders.
+        name: String,
+        /// The label or version that was asked for.
+        selection: PromptSelection,
+    },
 
     /// A request to the Langfuse API failed, such as when Langfuse couldn't be reached, rejected
     /// the keys or sent a response that isn't understood.

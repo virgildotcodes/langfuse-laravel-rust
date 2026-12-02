@@ -1,4 +1,4 @@
-//! Langfuse LLM observability, scores and prompt management for Laravel for Rust applications.
+#![doc = include_str!("../README.md")]
 
 mod api;
 mod client;

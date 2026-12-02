@@ -40,6 +40,7 @@ pub struct TraceAttributes {
 }
 
 impl TraceAttributes {
+    /// No attributes, to add to with the setters below.
     pub fn new() -> Self {
         Self::default()
     }
