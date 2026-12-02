@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
+use crate::api::{ApiClient, Prompts};
 use crate::config::{LangfuseConfig, TraceLink};
 use crate::ingestion::{FlushReport, Ingestion};
 use crate::mask::Mask;
@@ -18,6 +19,7 @@ pub struct Langfuse {
     service_name: String,
     mask: Mask,
     ingestion: OnceLock<Arc<Ingestion>>,
+    api: Option<ApiClient>,
     /// Whether [`shutdown`](Self::shutdown) was called, after which nothing more is sent.
     shut_down: AtomicBool,
 }
@@ -25,6 +27,7 @@ pub struct Langfuse {
 impl Langfuse {
     pub(crate) fn new(config: LangfuseConfig, service_name: String, mask: Mask) -> Self {
         Self {
+            api: ApiClient::new(&config),
             config,
             service_name,
             mask,
@@ -183,6 +186,13 @@ impl Langfuse {
         {
             score.queue(&ingestion);
         }
+    }
+
+    /// Langfuse's prompt management, such as
+    /// `langfuse.prompts().get("support").label("staging").fetch().await?`. It works while
+    /// tracing is disabled, as long as both keys are set.
+    pub fn prompts(&self) -> Prompts<'_> {
+        Prompts::new(self.api.as_ref())
     }
 
     /// Sends every finished observation and queued score now and reports what happened to the
