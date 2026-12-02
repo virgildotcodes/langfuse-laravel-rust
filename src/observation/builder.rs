@@ -4,12 +4,12 @@ use std::fmt::Display;
 use std::marker::PhantomData;
 
 use serde::Serialize;
-use serde_json::Value;
 
+use super::attributes::TraceAttributes;
 use super::handle::ObservationHandle;
 use super::kind::{Generation, Kind};
 use super::scope::Scope;
-use super::state::{Ending, Model, Observation, payload};
+use super::state::{Details, Ending, Observation, payload};
 use crate::client::Langfuse;
 
 /// An observation about to start, created with `langfuse.span(name)` or another observation type.
@@ -19,10 +19,7 @@ use crate::client::Langfuse;
 #[must_use = "an observation records nothing until it runs"]
 pub struct ObservationBuilder<'a, T = ()> {
     langfuse: &'a Langfuse,
-    kind: Kind,
-    name: Cow<'static, str>,
-    input: Option<Value>,
-    model: Model,
+    details: Details,
     marker: PhantomData<T>,
 }
 
@@ -30,17 +27,29 @@ impl<'a, T> ObservationBuilder<'a, T> {
     pub(crate) fn new(langfuse: &'a Langfuse, kind: Kind, name: Cow<'static, str>) -> Self {
         Self {
             langfuse,
-            kind,
-            name,
-            input: None,
-            model: Model::default(),
+            details: Details::new(kind, name),
             marker: PhantomData,
         }
     }
 
     /// Records what the observed work starts from.
     pub fn input(mut self, input: impl Serialize) -> Self {
-        self.input = payload(input);
+        self.details.input = payload(input);
+        self
+    }
+
+    /// Adds a metadata value, replacing any earlier one for `key`. Strings are sent as they are
+    /// and other values as JSON, such as `"pro"` as `pro` and `json!({"daily": 10})` as
+    /// `{"daily":10}`.
+    pub fn metadata(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
+        self.details.add_metadata(key.into(), value);
+        self
+    }
+
+    /// Sets trace attributes on this observation only, on top of the propagated ones. Unlike
+    /// propagated values, they aren't limited to 200 characters.
+    pub fn trace_attributes(mut self, attributes: TraceAttributes) -> Self {
+        self.details.add_trace_attributes(attributes);
         self
     }
 
@@ -80,30 +89,22 @@ impl<'a, T> ObservationBuilder<'a, T> {
         ObservationHandle::new(self.open(Scope::current(), "dropped without end"))
     }
 
-    pub(super) fn open(self, parent: Option<Scope>, abandoned: &'static str) -> Observation<T> {
-        Observation::start(
-            self.langfuse.ingestion(),
-            parent,
-            self.kind,
-            self.name,
-            self.input,
-            self.model,
-            abandoned,
-        )
+    pub(super) fn open(self, parent: Scope, abandoned: &'static str) -> Observation<T> {
+        Observation::start(self.langfuse.ingestion(), parent, self.details, abandoned)
     }
 }
 
 impl ObservationBuilder<'_, Generation> {
     /// Records the model the generation calls.
     pub fn model(mut self, name: impl Into<String>) -> Self {
-        self.model.name = Some(name.into());
+        self.details.model.name = Some(name.into());
         self
     }
 
     /// Records the parameters the model is called with, such as `json!({"temperature": 0.2})`.
     /// They must serialize to a JSON object.
     pub fn model_parameters(mut self, parameters: impl Serialize) -> Self {
-        self.model.set_parameters(parameters);
+        self.details.model.set_parameters(parameters);
         self
     }
 }

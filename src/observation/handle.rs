@@ -25,7 +25,7 @@ impl<T> ObservationHandle<T> {
     /// Starts `child` as a child of this observation, whatever observation the current task runs
     /// inside, such as `handle.child(langfuse.tool("search"))`.
     pub fn child<C>(&self, child: ObservationBuilder<'_, C>) -> ObservationHandle<C> {
-        ObservationHandle::new(child.open(Some(self.observation.scope()), "dropped without end"))
+        ObservationHandle::new(child.open(self.observation.scope(), "dropped without end"))
     }
 }
 

@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::config::LangfuseConfig;
 use crate::ingestion::{FlushReport, Ingestion};
-use crate::observation::{self, Generation, Kind, ObservationBuilder, Scope};
+use crate::observation::{self, Generation, Kind, ObservationBuilder, Scope, TraceAttributes};
 
 /// The Langfuse service, resolved from the container with `Inject<Langfuse>`.
 #[derive(Debug)]
@@ -105,6 +105,45 @@ impl Langfuse {
     /// Observations in a spawned task that isn't carried start a new trace.
     pub fn carry<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
         observation::carry(future)
+    }
+
+    /// `future` with `attributes` on every observation started while it runs, including in
+    /// tasks spawned with [`carry`](Self::carry), such as
+    /// `langfuse.propagate(TraceAttributes::new().user_id(id), langfuse.agent("support").run(..))`.
+    /// Observations already open, such as the one the call is inside, keep their attributes.
+    ///
+    /// Nested calls add to the outer attributes: their values win, their tags are added and their
+    /// metadata replaces values key by key. Values longer than 200 characters are dropped with a
+    /// warning, as Langfuse doesn't accept longer propagated values.
+    pub fn propagate<F: Future>(
+        &self,
+        attributes: TraceAttributes,
+        future: F,
+    ) -> impl Future<Output = F::Output> + use<F> {
+        let attributes = attributes.within_propagation_limit();
+        async move { Scope::current().propagating(attributes).enter(future).await }
+    }
+
+    /// Records the user the current request, command or job is for on every observation started
+    /// later in it, including in the queued jobs it dispatches. [`propagate`](Self::propagate)
+    /// and an observation's own trace attributes win over it.
+    ///
+    /// Outside the application, such as in a task spawned with `tokio::spawn`, it logs a warning
+    /// and does nothing. A user id longer than 200 characters is dropped with a warning.
+    pub fn identify(&self, user_id: impl Into<String>) {
+        observation::add_request_wide("identify", TraceAttributes::new().user_id(user_id));
+    }
+
+    /// Records the session the current request, command or job belongs to, like
+    /// [`identify`](Self::identify).
+    pub fn session(&self, session_id: impl Into<String>) {
+        observation::add_request_wide("session", TraceAttributes::new().session_id(session_id));
+    }
+
+    /// Adds tags to every observation started later in the current request, command or job, like
+    /// [`identify`](Self::identify).
+    pub fn tags<S: Into<String>>(&self, tags: impl IntoIterator<Item = S>) {
+        observation::add_request_wide("tags", TraceAttributes::new().tags(tags));
     }
 
     /// Exports every finished observation now and reports what happened to the observations

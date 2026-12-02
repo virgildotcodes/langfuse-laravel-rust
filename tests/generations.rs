@@ -76,6 +76,7 @@ async fn a_generation_exports_model_usage_cost_and_completion_start() {
     assert_eq!(
         keys,
         [
+            "langfuse.environment",
             "langfuse.observation.completion_start_time",
             "langfuse.observation.cost_details",
             "langfuse.observation.input",

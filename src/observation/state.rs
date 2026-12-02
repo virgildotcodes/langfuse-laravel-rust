@@ -11,8 +11,9 @@ use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator, SpanData, SpanEve
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use super::attributes::{TraceAttributes, metadata_value, request_wide};
 use super::kind::{Generation, Kind};
-use super::scope::Scope;
+use super::scope::{Parent, Scope};
 use crate::ingestion::Ingestion;
 
 /// An open observation, handed to the work it observes.
@@ -31,14 +32,47 @@ pub struct Observation<T = ()> {
 
 #[derive(Debug)]
 struct State {
-    kind: Kind,
-    name: Cow<'static, str>,
-    scope: Scope,
+    details: Details,
+    ids: Parent,
     parent: Option<SpanId>,
     start_time: SystemTime,
-    input: Option<Value>,
     output: Option<Value>,
-    model: Model,
+}
+
+/// What an observation records from its start, such as its builder's settings.
+#[derive(Debug)]
+pub(crate) struct Details {
+    pub(crate) kind: Kind,
+    pub(crate) name: Cow<'static, str>,
+    pub(crate) input: Option<Value>,
+    pub(crate) model: Model,
+    /// Observation metadata, encoded for export.
+    pub(crate) metadata: BTreeMap<String, String>,
+    /// The trace attributes set on this observation, which win over inherited ones.
+    pub(crate) trace: TraceAttributes,
+}
+
+impl Details {
+    pub(crate) fn new(kind: Kind, name: Cow<'static, str>) -> Self {
+        Self {
+            kind,
+            name,
+            input: None,
+            model: Model::default(),
+            metadata: BTreeMap::new(),
+            trace: TraceAttributes::default(),
+        }
+    }
+
+    pub(crate) fn add_metadata(&mut self, key: String, value: impl Serialize) {
+        if let Some(value) = metadata_value(value) {
+            self.metadata.insert(key, value);
+        }
+    }
+
+    pub(crate) fn add_trace_attributes(&mut self, attributes: TraceAttributes) {
+        self.trace = std::mem::take(&mut self.trace).merge(attributes);
+    }
 }
 
 /// How an observation ended.
@@ -113,22 +147,19 @@ impl Model {
 }
 
 impl<T> Observation<T> {
-    /// Starts an observation under `parent`, or in a new trace, with the ids it's exported under.
-    /// Without `ingestion` nothing it records is exported. Dropped while open, it ends as a warning
-    /// with the status message `abandoned`.
+    /// Starts an observation in `parent`'s scope, or in a new trace outside any observation, with
+    /// the ids it's exported under. Without `ingestion` nothing it records is exported. Dropped
+    /// while open, it ends as a warning with the status message `abandoned`.
     pub(crate) fn start(
         ingestion: Option<Arc<Ingestion>>,
-        parent: Option<Scope>,
-        kind: Kind,
-        name: Cow<'static, str>,
-        input: Option<Value>,
-        model: Model,
+        parent: Scope,
+        details: Details,
         abandoned: &'static str,
     ) -> Self {
-        let state = State::new(parent, kind, name, input, model);
+        let (state, scope) = State::new(parent, details);
 
         Self {
-            scope: state.scope,
+            scope,
             state: Mutex::new(Some(state)),
             ingestion,
             abandoned,
@@ -143,16 +174,29 @@ impl<T> Observation<T> {
         }
     }
 
+    /// Adds a metadata value, replacing any earlier one for `key`. Strings are sent as they are
+    /// and other values as JSON.
+    pub fn metadata(&self, key: impl Into<String>, value: impl Serialize) {
+        let key = key.into();
+        self.update(|state| state.details.add_metadata(key, value));
+    }
+
+    /// Sets trace attributes on this observation only, on top of the propagated ones and any set
+    /// earlier. Unlike propagated values, they aren't limited to 200 characters.
+    pub fn trace_attributes(&self, attributes: TraceAttributes) {
+        self.update(|state| state.details.add_trace_attributes(attributes));
+    }
+
     /// Records that something happened, such as a cache miss, as a child of this observation.
     pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
         if let Some(ingestion) = &self.ingestion {
-            event(ingestion, Some(self.scope()), name.into(), input);
+            event(ingestion, self.scope(), name.into(), input);
         }
     }
 
     /// The scope observations started inside this one nest under.
     pub(crate) fn scope(&self) -> Scope {
-        self.scope
+        self.scope.clone()
     }
 
     /// Ends the observation now and exports it, unless it has already ended.
@@ -184,41 +228,58 @@ impl<T> Drop for Observation<T> {
 }
 
 impl State {
-    fn new(parent: Option<Scope>, kind: Kind, name: Cow<'static, str>, input: Option<Value>, model: Model) -> Self {
-        let ids = RandomIdGenerator::default();
+    /// The state of an observation starting in `parent`'s scope, and the scope of the observations
+    /// nested under it, which inherit the trace attributes `parent` propagates.
+    fn new(parent: Scope, mut details: Details) -> (Self, Scope) {
+        let generator = RandomIdGenerator::default();
+        let ids = Parent {
+            trace_id: parent
+                .parent
+                .map_or_else(|| generator.new_trace_id(), |parent| parent.trace_id),
+            span_id: generator.new_span_id(),
+        };
+        let inherited = request_wide().merge(TraceAttributes::clone(&parent.attributes));
+        details.trace = inherited.merge(details.trace);
 
-        Self {
-            kind,
-            name,
-            scope: Scope {
-                trace_id: parent.map_or_else(|| ids.new_trace_id(), |parent| parent.trace_id),
-                span_id: ids.new_span_id(),
-            },
-            parent: parent.map(|parent| parent.span_id),
+        let state = Self {
+            details,
+            ids,
+            parent: parent.parent.map(|parent| parent.span_id),
             start_time: SystemTime::now(),
-            input,
             output: None,
-            model,
-        }
+        };
+        let scope = Scope {
+            parent: Some(ids),
+            attributes: parent.attributes,
+        };
+        (state, scope)
     }
 
     /// The span Langfuse receives for the observation, ended at `end_time` as `ending` says.
     fn into_span(self, end_time: SystemTime, ending: Ending) -> SpanData {
-        let mut attributes = vec![KeyValue::new("langfuse.observation.type", self.kind.as_str())];
-        if let Some(input) = self.input {
+        let details = self.details;
+        let mut attributes = vec![KeyValue::new("langfuse.observation.type", details.kind.as_str())];
+        if let Some(input) = details.input {
             attributes.push(KeyValue::new("langfuse.observation.input", input.to_string()));
         }
         if let Some(output) = self.output {
             attributes.push(KeyValue::new("langfuse.observation.output", output.to_string()));
         }
-        attributes.extend(self.model.attributes());
+        attributes.extend(details.model.attributes());
         let (ending, status) = ending.attributes_and_status();
         attributes.extend(ending);
+        attributes.extend(details.trace.into_key_values());
+        attributes.extend(
+            details
+                .metadata
+                .into_iter()
+                .map(|(key, value)| KeyValue::new(format!("langfuse.observation.metadata.{key}"), value)),
+        );
 
         SpanData {
             span_context: SpanContext::new(
-                self.scope.trace_id,
-                self.scope.span_id,
+                self.ids.trace_id,
+                self.ids.span_id,
                 TraceFlags::SAMPLED,
                 false,
                 TraceState::default(),
@@ -226,7 +287,7 @@ impl State {
             parent_span_id: self.parent.unwrap_or(SpanId::INVALID),
             parent_span_is_remote: false,
             span_kind: SpanKind::Internal,
-            name: self.name,
+            name: details.name,
             start_time: self.start_time,
             end_time,
             attributes,
@@ -241,9 +302,11 @@ impl State {
     }
 }
 
-/// Exports an event, which happens at one instant, under `parent` or in a new trace.
-pub(crate) fn event(ingestion: &Ingestion, parent: Option<Scope>, name: Cow<'static, str>, input: impl Serialize) {
-    let event = State::new(parent, Kind::Event, name, payload(input), Model::default());
+/// Exports an event, which happens at one instant, in `parent`'s scope.
+pub(crate) fn event(ingestion: &Ingestion, parent: Scope, name: Cow<'static, str>, input: impl Serialize) {
+    let mut details = Details::new(Kind::Event, name);
+    details.input = payload(input);
+    let (event, _) = State::new(parent, details);
     let time = event.start_time;
     ingestion.export(event.into_span(time, Ending::Finished));
 }
@@ -252,13 +315,13 @@ impl Observation<Generation> {
     /// Records the model that answered, replacing the one the generation started with.
     pub fn model(&self, name: impl Into<String>) {
         let name = name.into();
-        self.update(|state| state.model.name = Some(name));
+        self.update(|state| state.details.model.name = Some(name));
     }
 
     /// Records the parameters the model was called with, such as `json!({"temperature": 0.2})`.
     /// They must serialize to a JSON object.
     pub fn model_parameters(&self, parameters: impl Serialize) {
-        self.update(|state| state.model.set_parameters(parameters));
+        self.update(|state| state.details.model.set_parameters(parameters));
     }
 
     /// Records the units the call used under Langfuse's usage keys, such as
@@ -267,19 +330,19 @@ impl Observation<Generation> {
     /// pricing expects.
     pub fn usage<K: Into<String>>(&self, usage: impl IntoIterator<Item = (K, u64)>) {
         let usage = usage.into_iter().map(|(key, units)| (key.into(), units)).collect();
-        self.update(|state| state.model.usage = Some(usage));
+        self.update(|state| state.details.model.usage = Some(usage));
     }
 
     /// Records what the call cost, in USD, per usage key, replacing any earlier cost. Without it
     /// Langfuse infers the cost from the model and usage.
     pub fn cost<K: Into<String>>(&self, cost: impl IntoIterator<Item = (K, f64)>) {
         let cost = cost.into_iter().map(|(key, amount)| (key.into(), amount)).collect();
-        self.update(|state| state.model.cost = Some(cost));
+        self.update(|state| state.details.model.cost = Some(cost));
     }
 
     /// Records when the model started returning its answer, such as the first streamed chunk.
     pub fn completion_start_time(&self, time: SystemTime) {
-        self.update(|state| state.model.completion_start_time = Some(time));
+        self.update(|state| state.details.model.completion_start_time = Some(time));
     }
 }
 

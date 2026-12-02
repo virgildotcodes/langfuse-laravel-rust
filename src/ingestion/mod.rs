@@ -25,6 +25,8 @@ const QUEUE_SIZE: usize = 2048;
 #[derive(Debug)]
 pub(crate) struct Ingestion {
     processor: BatchSpanProcessor,
+    /// The environment and release, which Langfuse reads from every observation.
+    deployment: Vec<KeyValue>,
     tally: Arc<Tally>,
     timeout: Duration,
 }
@@ -45,12 +47,14 @@ impl Ingestion {
 
         Self {
             processor: BatchSpanProcessor::new(exporter, batching),
+            deployment: deployment(config).collect(),
             tally,
             timeout: config.timeout,
         }
     }
 
-    pub(crate) fn export(&self, span: SpanData) {
+    pub(crate) fn export(&self, mut span: SpanData) {
+        span.attributes.extend(self.deployment.iter().cloned());
         self.processor.on_end(span);
     }
 
@@ -75,15 +79,21 @@ impl Ingestion {
 /// The resource every export describes itself with, built only from the Langfuse settings so the
 /// host's `OTEL_RESOURCE_ATTRIBUTES` never leak into Langfuse.
 fn resource(config: &LangfuseConfig, service_name: &str) -> Resource {
+    Resource::builder_empty()
+        .with_service_name(service_name.to_owned())
+        .with_detector(Box::new(TelemetryResourceDetector))
+        .with_attributes(deployment(config))
+        .build()
+}
+
+/// The `langfuse.environment` and `langfuse.release` attributes.
+fn deployment(config: &LangfuseConfig) -> impl Iterator<Item = KeyValue> {
     let release = config
         .release
         .clone()
         .map(|release| KeyValue::new("langfuse.release", release));
 
-    Resource::builder_empty()
-        .with_service_name(service_name.to_owned())
-        .with_detector(Box::new(TelemetryResourceDetector))
-        .with_attribute(KeyValue::new("langfuse.environment", config.environment.clone()))
-        .with_attributes(release)
-        .build()
+    [KeyValue::new("langfuse.environment", config.environment.clone())]
+        .into_iter()
+        .chain(release)
 }

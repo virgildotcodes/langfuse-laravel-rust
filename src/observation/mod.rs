@@ -1,9 +1,12 @@
+mod attributes;
 mod builder;
 mod handle;
 mod kind;
 mod scope;
 mod state;
 
+pub use attributes::TraceAttributes;
+pub(crate) use attributes::add_request_wide;
 pub use builder::ObservationBuilder;
 pub use handle::ObservationHandle;
 pub use kind::{Generation, Kind};
