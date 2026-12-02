@@ -4,26 +4,7 @@ use langfuse::{Error, Langfuse};
 use opentelemetry_proto::tonic::trace::v1::Span;
 use serde_json::json;
 use support::stub::Stub;
-use support::{exporting_to, string_attribute};
-
-/// Every span the stub has received, after waiting for the first export.
-fn exported_spans(stub: &Stub) -> Vec<Span> {
-    stub.wait_for(1);
-    stub.requests()
-        .iter()
-        .flat_map(|request| request.export().resource_spans)
-        .flat_map(|resource| resource.scope_spans)
-        .flat_map(|scope| scope.spans)
-        .collect()
-}
-
-fn named<'a>(spans: &'a [Span], name: &str) -> &'a Span {
-    let mut matching = spans.iter().filter(|span| span.name == name);
-    match (matching.next(), matching.next()) {
-        (Some(span), None) => span,
-        _ => panic!("expected one span named {name:?}, got {spans:?}"),
-    }
-}
+use support::{exported_spans, exporting_to, named, string_attribute};
 
 fn assert_child_of(child: &Span, parent: &Span) {
     assert_eq!(

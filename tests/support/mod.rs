@@ -1,6 +1,7 @@
 // Each test binary uses a different part of the support code.
 #![allow(dead_code)]
 
+pub mod host;
 pub mod stub;
 
 use langfuse::LangfuseServiceProvider;
@@ -8,6 +9,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::tonic::trace::v1::Span;
 
 const LANGFUSE_VARIABLES: [&str; 16] = [
     "LANGFUSE_PUBLIC_KEY",
@@ -60,4 +62,35 @@ pub fn string_attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a
             Value::StringValue(value) => Some(value.as_str()),
             _ => None,
         })
+}
+
+/// The boolean value of the attribute `key`, if there is one.
+pub fn bool_attribute(attributes: &[KeyValue], key: &str) -> Option<bool> {
+    attributes
+        .iter()
+        .find(|attribute| attribute.key == key)
+        .and_then(|attribute| match attribute.value.as_ref()?.value.as_ref()? {
+            Value::BoolValue(value) => Some(*value),
+            _ => None,
+        })
+}
+
+/// Every span the stub has received, after waiting for the first export.
+pub fn exported_spans(stub: &stub::Stub) -> Vec<Span> {
+    stub.wait_for(1);
+    stub.requests()
+        .iter()
+        .flat_map(|request| request.export().resource_spans)
+        .flat_map(|resource| resource.scope_spans)
+        .flat_map(|scope| scope.spans)
+        .collect()
+}
+
+/// The one span called `name`.
+pub fn named<'a>(spans: &'a [Span], name: &str) -> &'a Span {
+    let mut matching = spans.iter().filter(|span| span.name == name);
+    match (matching.next(), matching.next()) {
+        (Some(span), None) => span,
+        _ => panic!("expected one span named {name:?}, got {spans:?}"),
+    }
 }

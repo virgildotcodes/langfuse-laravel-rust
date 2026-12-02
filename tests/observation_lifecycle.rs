@@ -7,18 +7,7 @@ use langfuse::{Error, Langfuse};
 use opentelemetry_proto::tonic::trace::v1::Span;
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use support::stub::Stub;
-use support::{exporting_to, string_attribute};
-
-/// Every span the stub has received, after waiting for the first export.
-fn exported_spans(stub: &Stub) -> Vec<Span> {
-    stub.wait_for(1);
-    stub.requests()
-        .iter()
-        .flat_map(|request| request.export().resource_spans)
-        .flat_map(|resource| resource.scope_spans)
-        .flat_map(|scope| scope.spans)
-        .collect()
-}
+use support::{exported_spans, exporting_to, string_attribute};
 
 fn exported_span(stub: &Stub) -> Span {
     match &exported_spans(stub)[..] {

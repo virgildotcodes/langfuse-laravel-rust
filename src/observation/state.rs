@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 
 use super::attributes::{TraceAttributes, metadata_value, request_wide};
 use super::kind::{Generation, Kind};
-use super::scope::{Parent, Scope};
+use super::scope::{Parent, Scope, host_span};
 use crate::ingestion::Ingestion;
 
 /// An open observation, handed to the work it observes.
@@ -35,6 +35,8 @@ struct State {
     details: Details,
     ids: Parent,
     parent: Option<SpanId>,
+    /// Whether it's top-level: the start of the application's work in its trace.
+    app_root: bool,
     start_time: SystemTime,
     output: Option<Value>,
 }
@@ -50,6 +52,9 @@ pub(crate) struct Details {
     pub(crate) metadata: BTreeMap<String, String>,
     /// The trace attributes set on this observation, which win over inherited ones.
     pub(crate) trace: TraceAttributes,
+    /// Whether it starts a new trace, rather than continue the host application's, when it's
+    /// top-level.
+    pub(crate) detached: bool,
 }
 
 impl Details {
@@ -61,6 +66,7 @@ impl Details {
             model: Model::default(),
             metadata: BTreeMap::new(),
             trace: TraceAttributes::default(),
+            detached: false,
         }
     }
 
@@ -190,7 +196,7 @@ impl<T> Observation<T> {
     /// Records that something happened, such as a cache miss, as a child of this observation.
     pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
         if let Some(ingestion) = &self.ingestion {
-            event(ingestion, self.scope(), name.into(), input);
+            event(ingestion, self.scope(), Details::new(Kind::Event, name.into()), input);
         }
     }
 
@@ -230,27 +236,54 @@ impl<T> Drop for Observation<T> {
 impl State {
     /// The state of an observation starting in `parent`'s scope, and the scope of the observations
     /// nested under it, which inherit the trace attributes `parent` propagates.
+    ///
+    /// Outside any observation it's top-level: it continues the trace of the host application's
+    /// current span, named after the observation unless a trace name is set, or, without a host
+    /// span or when detached, starts a new trace. The observations nested under it inherit the
+    /// trace name and host trace id it defaults to, below the propagated attributes.
     fn new(parent: Scope, mut details: Details) -> (Self, Scope) {
         let generator = RandomIdGenerator::default();
+        let (trace_id, parent_span_id, defaults) = match parent.parent {
+            Some(parent) => (parent.trace_id, Some(parent.span_id), TraceAttributes::new()),
+            None => match host_span() {
+                Some(host) if !details.detached => (
+                    host.trace_id(),
+                    Some(host.span_id()),
+                    TraceAttributes::new().trace_name(details.trace.trace_name_or(&details.name)),
+                ),
+                Some(host) => (
+                    generator.new_trace_id(),
+                    None,
+                    TraceAttributes::new().metadata("laravel_trace_id", host.trace_id().to_string()),
+                ),
+                None => (generator.new_trace_id(), None, TraceAttributes::new()),
+            },
+        };
         let ids = Parent {
-            trace_id: parent
-                .parent
-                .map_or_else(|| generator.new_trace_id(), |parent| parent.trace_id),
+            trace_id,
             span_id: generator.new_span_id(),
         };
-        let inherited = request_wide().merge(TraceAttributes::clone(&parent.attributes));
+        let inherited = defaults
+            .clone()
+            .merge(request_wide())
+            .merge(TraceAttributes::clone(&parent.attributes));
         details.trace = inherited.merge(details.trace);
+        let attributes = match parent.parent {
+            Some(_) => parent.attributes,
+            None => Arc::new(defaults.merge(Arc::unwrap_or_clone(parent.attributes))),
+        };
 
         let state = Self {
             details,
             ids,
-            parent: parent.parent.map(|parent| parent.span_id),
+            parent: parent_span_id,
+            app_root: parent.parent.is_none(),
             start_time: SystemTime::now(),
             output: None,
         };
         let scope = Scope {
             parent: Some(ids),
-            attributes: parent.attributes,
+            attributes,
         };
         (state, scope)
     }
@@ -259,6 +292,9 @@ impl State {
     fn into_span(self, end_time: SystemTime, ending: Ending) -> SpanData {
         let details = self.details;
         let mut attributes = vec![KeyValue::new("langfuse.observation.type", details.kind.as_str())];
+        if self.app_root {
+            attributes.push(KeyValue::new("langfuse.internal.is_app_root", true));
+        }
         if let Some(input) = details.input {
             attributes.push(KeyValue::new("langfuse.observation.input", input.to_string()));
         }
@@ -303,8 +339,7 @@ impl State {
 }
 
 /// Exports an event, which happens at one instant, in `parent`'s scope.
-pub(crate) fn event(ingestion: &Ingestion, parent: Scope, name: Cow<'static, str>, input: impl Serialize) {
-    let mut details = Details::new(Kind::Event, name);
+pub(crate) fn event(ingestion: &Ingestion, parent: Scope, mut details: Details, input: impl Serialize) {
     details.input = payload(input);
     let (event, _) = State::new(parent, details);
     let time = event.start_time;

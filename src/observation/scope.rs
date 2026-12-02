@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use opentelemetry::trace::{SpanId, TraceId};
+use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceId};
 
 use super::attributes::TraceAttributes;
 
@@ -51,4 +51,20 @@ impl Scope {
 /// `future` running inside the current scope wherever it's polled, such as a spawned task.
 pub(crate) fn carry<F: Future>(future: F) -> impl Future<Output = F::Output> {
     Scope::current().enter(future)
+}
+
+/// The span the host application's own OpenTelemetry tracing is in, if any, which top-level
+/// observations continue the trace of.
+///
+/// `tracing-opentelemetry` attaches every span it exports to the current OTel context while the
+/// span is entered, so the context holds the nearest exported span, even inside `tracing` spans
+/// its filter leaves out. The context is only read, so the host's own instrumentation never sees
+/// an observation as its current span.
+pub(crate) fn host_span() -> Option<SpanContext> {
+    let context = opentelemetry::Context::current();
+    if context.is_telemetry_suppressed() {
+        return None;
+    }
+    let span = context.span().span_context().clone();
+    span.is_valid().then_some(span)
 }

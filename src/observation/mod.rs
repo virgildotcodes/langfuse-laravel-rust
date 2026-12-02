@@ -12,4 +12,4 @@ pub use handle::ObservationHandle;
 pub use kind::{Generation, Kind};
 pub(crate) use scope::{Scope, carry};
 pub use state::Observation;
-pub(crate) use state::event;
+pub(crate) use state::{Details, event};

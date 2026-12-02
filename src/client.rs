@@ -4,9 +4,9 @@ use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
-use crate::config::LangfuseConfig;
+use crate::config::{LangfuseConfig, TraceLink};
 use crate::ingestion::{FlushReport, Ingestion};
-use crate::observation::{self, Generation, Kind, ObservationBuilder, Scope, TraceAttributes};
+use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Scope, TraceAttributes};
 
 /// The Langfuse service, resolved from the container with `Inject<Langfuse>`.
 #[derive(Debug)]
@@ -96,7 +96,12 @@ impl Langfuse {
     /// Records that something happened at one instant, nested under the current observation.
     pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
         if let Some(ingestion) = self.ingestion() {
-            observation::event(&ingestion, Scope::current(), name.into(), input);
+            observation::event(
+                &ingestion,
+                Scope::current(),
+                self.details(Kind::Event, name.into()),
+                input,
+            );
         }
     }
 
@@ -156,6 +161,13 @@ impl Langfuse {
         tokio::task::spawn_blocking(move || ingestion.flush())
             .await
             .unwrap_or_default()
+    }
+
+    /// The details an observation of `kind` starts with, before its builder's settings.
+    pub(crate) fn details(&self, kind: Kind, name: Cow<'static, str>) -> Details {
+        let mut details = Details::new(kind, name);
+        details.detached = self.config.trace_link == TraceLink::Detached;
+        details
     }
 
     /// Where finished observations go, started on first use, or `None` when tracing is disabled.

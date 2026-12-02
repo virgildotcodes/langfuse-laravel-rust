@@ -27,7 +27,7 @@ impl<'a, T> ObservationBuilder<'a, T> {
     pub(crate) fn new(langfuse: &'a Langfuse, kind: Kind, name: Cow<'static, str>) -> Self {
         Self {
             langfuse,
-            details: Details::new(kind, name),
+            details: langfuse.details(kind, name),
             marker: PhantomData,
         }
     }
@@ -50,6 +50,15 @@ impl<'a, T> ObservationBuilder<'a, T> {
     /// propagated values, they aren't limited to 200 characters.
     pub fn trace_attributes(mut self, attributes: TraceAttributes) -> Self {
         self.details.add_trace_attributes(attributes);
+        self
+    }
+
+    /// Starts a new trace even inside a span of the host application's own tracing, as
+    /// `LANGFUSE_TRACE_LINK=detached` does for every observation. The host's trace id is recorded
+    /// as the trace metadata `laravel_trace_id`. Observations nested under another one stay in
+    /// its trace.
+    pub fn detached(mut self) -> Self {
+        self.details.detached = true;
         self
     }
 

@@ -102,6 +102,11 @@ impl TraceAttributes {
         self
     }
 
+    /// The trace name these attributes set, or `name`.
+    pub(crate) fn trace_name_or(&self, name: &str) -> String {
+        self.trace_name.as_deref().unwrap_or(name).to_owned()
+    }
+
     /// These attributes without the values too long to propagate, dropped with a warning.
     pub(crate) fn within_propagation_limit(mut self) -> Self {
         let fits = |what: &str, value: &str| {
