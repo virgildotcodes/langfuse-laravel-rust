@@ -26,6 +26,8 @@ pub(crate) struct Scope {
 pub(crate) struct Parent {
     pub(crate) trace_id: TraceId,
     pub(crate) span_id: SpanId,
+    /// Whether its trace is exported, which its top-level observation decided for the whole trace.
+    pub(crate) sampled: bool,
 }
 
 impl Scope {

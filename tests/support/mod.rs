@@ -30,27 +30,41 @@ const LANGFUSE_VARIABLES: [&str; 16] = [
     "LANGFUSE_PROMPT_CACHE_GRACE",
 ];
 
+const KEYS: [(&str, &str); 2] = [
+    ("LANGFUSE_PUBLIC_KEY", "pk-lf-test"),
+    ("LANGFUSE_SECRET_KEY", "sk-lf-test"),
+];
+
 /// A test application whose Langfuse settings come only from the test, never the developer's
 /// environment.
 pub fn configure() -> ApplicationBuilder {
+    configure_with(LangfuseServiceProvider::default())
+}
+
+/// A test application like [`configure`]'s that registers Langfuse with `provider`.
+pub fn configure_with(provider: LangfuseServiceProvider) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs(LANGFUSE_VARIABLES.map(|name| (name, "")))
         .with_providers(|providers| {
-            providers.add(LangfuseServiceProvider::default());
+            providers.add(provider);
         })
 }
 
 pub fn with_keys() -> ApplicationBuilder {
-    configure().with_envs([
-        ("LANGFUSE_PUBLIC_KEY", "pk-lf-test"),
-        ("LANGFUSE_SECRET_KEY", "sk-lf-test"),
-    ])
+    configure().with_envs(KEYS)
 }
 
 /// A test application that sends everything to `stub`.
 pub fn exporting_to(stub: &stub::Stub) -> ApplicationBuilder {
-    with_keys().with_env("LANGFUSE_BASE_URL", stub.url())
+    exporting_with(stub, LangfuseServiceProvider::default())
+}
+
+/// A test application that registers Langfuse with `provider` and sends everything to `stub`.
+pub fn exporting_with(stub: &stub::Stub, provider: LangfuseServiceProvider) -> ApplicationBuilder {
+    configure_with(provider)
+        .with_envs(KEYS)
+        .with_env("LANGFUSE_BASE_URL", stub.url())
 }
 
 /// The string value of the attribute `key`, if there is one.

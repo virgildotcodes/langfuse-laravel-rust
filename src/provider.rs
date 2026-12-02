@@ -1,16 +1,32 @@
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
+use serde_json::Value;
 
 use crate::client::Langfuse;
 use crate::config::LangfuseConfig;
 use crate::error::Error;
+use crate::mask::Mask;
 
 /// Registers Langfuse with an application:
 /// `providers.add(LangfuseServiceProvider::default())`.
 #[derive(Debug, Default)]
-#[non_exhaustive]
-pub struct LangfuseServiceProvider {}
+pub struct LangfuseServiceProvider {
+    mask: Mask,
+}
+
+impl LangfuseServiceProvider {
+    /// Rewrites every input, output and metadata payload before it's exported, such as to redact
+    /// personal data: `LangfuseServiceProvider::default().mask(|payload| redact(payload))`.
+    ///
+    /// Metadata reaches the mask as one object of all an observation's metadata, and trace
+    /// metadata as another. If the mask panics, the payload is exported as
+    /// `<fully masked due to failed mask function>` instead.
+    pub fn mask(mut self, mask: impl Fn(Value) -> Value + Send + Sync + 'static) -> Self {
+        self.mask = Mask::new(mask);
+        self
+    }
+}
 
 impl ServiceProvider for LangfuseServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
@@ -18,12 +34,17 @@ impl ServiceProvider for LangfuseServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
-        app.singleton(async |app| {
-            let config = app.config();
-            Ok(Langfuse::new(
-                config.section::<LangfuseConfig>().clone(),
-                config.app.name.clone(),
-            ))
+        let mask = self.mask.clone();
+        app.singleton(move |app| {
+            let mask = mask.clone();
+            async move {
+                let config = app.config();
+                Ok(Langfuse::new(
+                    config.section::<LangfuseConfig>().clone(),
+                    config.app.name.clone(),
+                    mask,
+                ))
+            }
         });
     }
 

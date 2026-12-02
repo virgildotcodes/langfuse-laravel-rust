@@ -5,16 +5,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use laravel::time::Timestamp;
-use opentelemetry::trace::{SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceState};
+use opentelemetry::trace::{SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState};
 use opentelemetry::{InstrumentationScope, KeyValue};
 use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator, SpanData, SpanEvents, SpanLinks};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::attributes::{TraceAttributes, metadata_value, request_wide};
+use super::attributes::{TraceAttributes, metadata_attributes, request_wide};
 use super::kind::{Generation, Kind};
 use super::scope::{Parent, Scope, host_span};
 use crate::ingestion::Ingestion;
+use crate::mask::Mask;
 
 /// An open observation, handed to the work it observes.
 ///
@@ -48,13 +49,15 @@ pub(crate) struct Details {
     pub(crate) name: Cow<'static, str>,
     pub(crate) input: Option<Value>,
     pub(crate) model: Model,
-    /// Observation metadata, encoded for export.
-    pub(crate) metadata: BTreeMap<String, String>,
+    pub(crate) metadata: BTreeMap<String, Value>,
     /// The trace attributes set on this observation, which win over inherited ones.
     pub(crate) trace: TraceAttributes,
     /// Whether it starts a new trace, rather than continue the host application's, when it's
     /// top-level.
     pub(crate) detached: bool,
+    /// The share of traces exported, which decides whether its trace is exported when it's
+    /// top-level. Nested observations follow their trace's decision.
+    pub(crate) sample_rate: f64,
 }
 
 impl Details {
@@ -67,11 +70,12 @@ impl Details {
             metadata: BTreeMap::new(),
             trace: TraceAttributes::default(),
             detached: false,
+            sample_rate: 1.0,
         }
     }
 
     pub(crate) fn add_metadata(&mut self, key: String, value: impl Serialize) {
-        if let Some(value) = metadata_value(value) {
+        if let Some(value) = payload(value) {
             self.metadata.insert(key, value);
         }
     }
@@ -154,15 +158,17 @@ impl Model {
 
 impl<T> Observation<T> {
     /// Starts an observation in `parent`'s scope, or in a new trace outside any observation, with
-    /// the ids it's exported under. Without `ingestion` nothing it records is exported. Dropped
-    /// while open, it ends as a warning with the status message `abandoned`.
+    /// the ids it's exported under. It's exported to `ingestion`, which is only asked for when its
+    /// trace is sampled; without one nothing it records is exported. Dropped while open, it ends
+    /// as a warning with the status message `abandoned`.
     pub(crate) fn start(
-        ingestion: Option<Arc<Ingestion>>,
+        ingestion: impl FnOnce() -> Option<Arc<Ingestion>>,
         parent: Scope,
         details: Details,
         abandoned: &'static str,
     ) -> Self {
         let (state, scope) = State::new(parent, details);
+        let ingestion = state.ids.sampled.then(ingestion).flatten();
 
         Self {
             scope,
@@ -195,9 +201,12 @@ impl<T> Observation<T> {
 
     /// Records that something happened, such as a cache miss, as a child of this observation.
     pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
-        if let Some(ingestion) = &self.ingestion {
-            event(ingestion, self.scope(), Details::new(Kind::Event, name.into()), input);
-        }
+        event(
+            || self.ingestion.clone(),
+            self.scope(),
+            Details::new(Kind::Event, name.into()),
+            input,
+        );
     }
 
     /// The scope observations started inside this one nest under.
@@ -211,7 +220,7 @@ impl<T> Observation<T> {
             return;
         };
         if let Some(ingestion) = &self.ingestion {
-            ingestion.export(state.into_span(SystemTime::now(), ending));
+            ingestion.export(state.into_span(SystemTime::now(), ending, ingestion.mask()));
         }
     }
 
@@ -239,8 +248,9 @@ impl State {
     ///
     /// Outside any observation it's top-level: it continues the trace of the host application's
     /// current span, named after the observation unless a trace name is set, or, without a host
-    /// span or when detached, starts a new trace. The observations nested under it inherit the
-    /// trace name and host trace id it defaults to, below the propagated attributes.
+    /// span or when detached, starts a new trace. Either way it decides whether the trace is
+    /// exported, whatever the host decided for its own spans. The observations nested under it
+    /// inherit the trace name and host trace id it defaults to, below the propagated attributes.
     fn new(parent: Scope, mut details: Details) -> (Self, Scope) {
         let generator = RandomIdGenerator::default();
         let (trace_id, parent_span_id, defaults) = match parent.parent {
@@ -259,9 +269,13 @@ impl State {
                 None => (generator.new_trace_id(), None, TraceAttributes::new()),
             },
         };
+        let sampled = parent
+            .parent
+            .map_or_else(|| is_sampled(trace_id, details.sample_rate), |parent| parent.sampled);
         let ids = Parent {
             trace_id,
             span_id: generator.new_span_id(),
+            sampled,
         };
         let inherited = defaults
             .clone()
@@ -288,29 +302,35 @@ impl State {
         (state, scope)
     }
 
-    /// The span Langfuse receives for the observation, ended at `end_time` as `ending` says.
-    fn into_span(self, end_time: SystemTime, ending: Ending) -> SpanData {
+    /// The span Langfuse receives for the observation, ended at `end_time` as `ending` says, with
+    /// its payloads rewritten by `mask`.
+    fn into_span(self, end_time: SystemTime, ending: Ending, mask: &Mask) -> SpanData {
         let details = self.details;
         let mut attributes = vec![KeyValue::new("langfuse.observation.type", details.kind.as_str())];
         if self.app_root {
             attributes.push(KeyValue::new("langfuse.internal.is_app_root", true));
         }
         if let Some(input) = details.input {
-            attributes.push(KeyValue::new("langfuse.observation.input", input.to_string()));
+            attributes.push(KeyValue::new(
+                "langfuse.observation.input",
+                mask.apply(input).to_string(),
+            ));
         }
         if let Some(output) = self.output {
-            attributes.push(KeyValue::new("langfuse.observation.output", output.to_string()));
+            attributes.push(KeyValue::new(
+                "langfuse.observation.output",
+                mask.apply(output).to_string(),
+            ));
         }
         attributes.extend(details.model.attributes());
         let (ending, status) = ending.attributes_and_status();
         attributes.extend(ending);
-        attributes.extend(details.trace.into_key_values());
-        attributes.extend(
-            details
-                .metadata
-                .into_iter()
-                .map(|(key, value)| KeyValue::new(format!("langfuse.observation.metadata.{key}"), value)),
-        );
+        attributes.extend(details.trace.into_key_values(mask));
+        attributes.extend(metadata_attributes(
+            "langfuse.observation.metadata",
+            details.metadata,
+            mask,
+        ));
 
         SpanData {
             span_context: SpanContext::new(
@@ -338,12 +358,31 @@ impl State {
     }
 }
 
-/// Exports an event, which happens at one instant, in `parent`'s scope.
-pub(crate) fn event(ingestion: &Ingestion, parent: Scope, mut details: Details, input: impl Serialize) {
+/// Exports an event, which happens at one instant, in `parent`'s scope to `ingestion`, which is
+/// only asked for when its trace is sampled.
+pub(crate) fn event(
+    ingestion: impl FnOnce() -> Option<Arc<Ingestion>>,
+    parent: Scope,
+    mut details: Details,
+    input: impl Serialize,
+) {
     details.input = payload(input);
     let (event, _) = State::new(parent, details);
-    let time = event.start_time;
-    ingestion.export(event.into_span(time, Ending::Finished));
+    if let Some(ingestion) = event.ids.sampled.then(ingestion).flatten() {
+        let time = event.start_time;
+        ingestion.export(event.into_span(time, Ending::Finished, ingestion.mask()));
+    }
+}
+
+/// Whether a trace is exported at `rate`, decided from its id as OTel's `TraceIdRatioBased`
+/// sampler decides, so every process that samples the trace by its id makes the same decision.
+fn is_sampled(trace_id: TraceId, rate: f64) -> bool {
+    if rate >= 1.0 {
+        return true;
+    }
+    let low_bits = u128::from_be_bytes(trace_id.to_bytes()) as u64;
+    let bound = (rate.max(0.0) * (1_u64 << 63) as f64) as u64;
+    (low_bits >> 1) < bound
 }
 
 impl Observation<Generation> {

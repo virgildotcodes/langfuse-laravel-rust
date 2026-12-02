@@ -99,7 +99,8 @@ impl<'a, T> ObservationBuilder<'a, T> {
     }
 
     pub(super) fn open(self, parent: Scope, abandoned: &'static str) -> Observation<T> {
-        Observation::start(self.langfuse.ingestion(), parent, self.details, abandoned)
+        let langfuse = self.langfuse;
+        Observation::start(|| langfuse.ingestion(), parent, self.details, abandoned)
     }
 }
 

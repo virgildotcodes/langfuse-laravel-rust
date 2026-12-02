@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::config::{LangfuseConfig, TraceLink};
 use crate::ingestion::{FlushReport, Ingestion};
+use crate::mask::Mask;
 use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Scope, TraceAttributes};
 
 /// The Langfuse service, resolved from the container with `Inject<Langfuse>`.
@@ -13,14 +14,16 @@ use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Sc
 pub struct Langfuse {
     config: LangfuseConfig,
     service_name: String,
+    mask: Mask,
     ingestion: OnceLock<Arc<Ingestion>>,
 }
 
 impl Langfuse {
-    pub(crate) fn new(config: LangfuseConfig, service_name: String) -> Self {
+    pub(crate) fn new(config: LangfuseConfig, service_name: String, mask: Mask) -> Self {
         Self {
             config,
             service_name,
+            mask,
             ingestion: OnceLock::new(),
         }
     }
@@ -95,14 +98,12 @@ impl Langfuse {
 
     /// Records that something happened at one instant, nested under the current observation.
     pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
-        if let Some(ingestion) = self.ingestion() {
-            observation::event(
-                &ingestion,
-                Scope::current(),
-                self.details(Kind::Event, name.into()),
-                input,
-            );
-        }
+        observation::event(
+            || self.ingestion(),
+            Scope::current(),
+            self.details(Kind::Event, name.into()),
+            input,
+        );
     }
 
     /// `future` nested under the current observation wherever it runs. Tasks don't inherit the
@@ -167,6 +168,7 @@ impl Langfuse {
     pub(crate) fn details(&self, kind: Kind, name: Cow<'static, str>) -> Details {
         let mut details = Details::new(kind, name);
         details.detached = self.config.trace_link == TraceLink::Detached;
+        details.sample_rate = self.config.sample_rate;
         details
     }
 
@@ -174,7 +176,7 @@ impl Langfuse {
     pub(crate) fn ingestion(&self) -> Option<Arc<Ingestion>> {
         self.is_tracing_enabled().then(|| {
             self.ingestion
-                .get_or_init(|| Arc::new(Ingestion::start(&self.config, &self.service_name)))
+                .get_or_init(|| Arc::new(Ingestion::start(&self.config, &self.service_name, self.mask.clone())))
                 .clone()
         })
     }

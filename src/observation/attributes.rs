@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::state::payload;
+use crate::mask::Mask;
 
 /// The longest propagated value Langfuse accepts, in characters, as the official SDKs enforce.
 const PROPAGATED_LIMIT: usize = 200;
@@ -33,7 +34,7 @@ pub struct TraceAttributes {
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    metadata: BTreeMap<String, String>,
+    metadata: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     public: bool,
 }
@@ -75,7 +76,7 @@ impl TraceAttributes {
 
     /// Adds a trace metadata value. Strings are sent as they are and other values as JSON.
     pub fn metadata(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
-        if let Some(value) = metadata_value(value) {
+        if let Some(value) = payload(value) {
             self.metadata.insert(key.into(), value);
         }
         self
@@ -126,20 +127,17 @@ impl TraceAttributes {
         self.trace_name = self.trace_name.filter(|name| fits("trace name", name));
         self.version = self.version.filter(|version| fits("version", version));
         self.metadata
-            .retain(|key, value| fits(&format!("trace metadata value `{key}`"), value));
+            .retain(|key, value| fits(&format!("trace metadata value `{key}`"), &metadata_text(value)));
         self
     }
 
-    /// The span attributes Langfuse reads these from.
-    pub(crate) fn into_key_values(self) -> impl Iterator<Item = KeyValue> {
+    /// The span attributes Langfuse reads these from, with the metadata rewritten by `mask`.
+    pub(crate) fn into_key_values(self, mask: &Mask) -> impl Iterator<Item = KeyValue> {
         let tags = (!self.tags.is_empty()).then(|| {
             let tags = self.tags.into_iter().map(StringValue::from).collect();
             KeyValue::new("langfuse.trace.tags", opentelemetry::Value::Array(Array::String(tags)))
         });
-        let metadata = self
-            .metadata
-            .into_iter()
-            .map(|(key, value)| KeyValue::new(format!("langfuse.trace.metadata.{key}"), value));
+        let metadata = metadata_attributes("langfuse.trace.metadata", self.metadata, mask);
 
         [
             self.user_id.map(|user_id| KeyValue::new("user.id", user_id)),
@@ -189,10 +187,30 @@ fn add_tags(tags: &mut Vec<String>, new: impl IntoIterator<Item = String>) {
     }
 }
 
+/// `metadata`, rewritten by `mask`, as the attributes Langfuse reads it from: one per key under
+/// `prefix`, or one at `prefix` when the mask replaces the whole object, such as when it fails.
+pub(crate) fn metadata_attributes(
+    prefix: &'static str,
+    metadata: BTreeMap<String, Value>,
+    mask: &Mask,
+) -> Vec<KeyValue> {
+    if metadata.is_empty() {
+        return Vec::new();
+    }
+
+    match mask.apply(Value::Object(metadata.into_iter().collect())) {
+        Value::Object(metadata) => metadata
+            .iter()
+            .map(|(key, value)| KeyValue::new(format!("{prefix}.{key}"), metadata_text(value)))
+            .collect(),
+        masked => vec![KeyValue::new(prefix, metadata_text(&masked))],
+    }
+}
+
 /// `value` as Langfuse stores metadata from this SDK: strings unquoted, anything else as JSON.
-pub(crate) fn metadata_value(value: impl Serialize) -> Option<String> {
-    payload(value).map(|value| match value {
-        Value::String(value) => value,
+fn metadata_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
         value => value.to_string(),
-    })
+    }
 }

@@ -4,6 +4,7 @@ mod client;
 mod config;
 mod error;
 mod ingestion;
+mod mask;
 mod observation;
 mod provider;
 

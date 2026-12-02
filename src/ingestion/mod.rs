@@ -14,6 +14,7 @@ use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SpanData,
 pub use report::FlushReport;
 
 use crate::config::LangfuseConfig;
+use crate::mask::Mask;
 use exporter::LangfuseSpanExporter;
 use report::Tally;
 use transport::Transport;
@@ -29,10 +30,12 @@ pub(crate) struct Ingestion {
     deployment: Vec<KeyValue>,
     tally: Arc<Tally>,
     timeout: Duration,
+    /// What payloads are rewritten with before they're exported.
+    mask: Mask,
 }
 
 impl Ingestion {
-    pub(crate) fn start(config: &LangfuseConfig, service_name: &str) -> Self {
+    pub(crate) fn start(config: &LangfuseConfig, service_name: &str, mask: Mask) -> Self {
         let tally = Arc::new(Tally::default());
         let mut exporter = LangfuseSpanExporter::new(Transport::new(config), config.timeout, tally.clone());
         exporter.set_resource(&resource(config, service_name));
@@ -50,7 +53,12 @@ impl Ingestion {
             deployment: deployment(config).collect(),
             tally,
             timeout: config.timeout,
+            mask,
         }
+    }
+
+    pub(crate) fn mask(&self) -> &Mask {
+        &self.mask
     }
 
     pub(crate) fn export(&self, mut span: SpanData) {

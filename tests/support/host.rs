@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::trace::{SdkTracerProvider, SimpleSpanProcessor, SpanData, SpanExporter};
+use opentelemetry_sdk::trace::{SdkTracerProvider, SimpleSpanProcessor, SpanData, SpanExporter, TracerProviderBuilder};
 use tracing::instrument::{WithDispatch, WithSubscriber};
 use tracing::{Dispatch, Instrument};
 use tracing_subscriber::filter::LevelFilter;
@@ -20,8 +20,13 @@ pub struct Host {
 
 impl Host {
     pub fn start() -> Self {
+        Self::configured(|provider| provider)
+    }
+
+    /// A host whose tracer provider `configure` adjusts, such as with its own sampler or ids.
+    pub fn configured(configure: impl FnOnce(TracerProviderBuilder) -> TracerProviderBuilder) -> Self {
         let spans = Arc::new(Mutex::new(Vec::new()));
-        let provider = SdkTracerProvider::builder()
+        let provider = configure(SdkTracerProvider::builder())
             .with_span_processor(SimpleSpanProcessor::new(Recorder(spans.clone())))
             .build();
         let subscriber = tracing_subscriber::registry().with(
