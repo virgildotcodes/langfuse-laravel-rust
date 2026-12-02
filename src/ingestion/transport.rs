@@ -9,14 +9,15 @@ use flate2::write::GzEncoder;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message;
 use reqwest::StatusCode;
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
+use serde::Deserialize;
 
 use crate::config::{Compression, LangfuseConfig};
 
-/// Posts encoded OTLP exports to Langfuse's trace endpoint.
+/// Posts encoded observations and scores to Langfuse's ingestion endpoints.
 pub(crate) struct Transport {
-    endpoint: String,
+    base_url: String,
     public_key: String,
     secret_key: String,
     compression: Compression,
@@ -27,10 +28,10 @@ pub(crate) struct Transport {
 /// each further retry.
 const FIRST_BACKOFF: Duration = Duration::from_millis(500);
 
-/// Langfuse's answer to an export it accepted.
+/// Langfuse's answer to a request it accepted.
 #[derive(Debug, Default)]
 pub(crate) struct Accepted {
-    /// Observations in the export that Langfuse rejected.
+    /// Items in the request that Langfuse rejected.
     pub(crate) rejected: usize,
     /// Langfuse's explanation of the rejection.
     pub(crate) reason: String,
@@ -48,23 +49,18 @@ pub(crate) enum TransportError {
     Request(#[from] reqwest::Error),
     #[error("the export couldn't be compressed: {0}")]
     Compression(#[from] std::io::Error),
-    #[error("the export ran out of time")]
+    #[error("the request ran out of time")]
     OutOfTime,
 }
 
 impl TransportError {
-    /// How long to wait before trying again, or `None` when trying again can't help.
-    fn retry_delay(&self, backoff: Duration) -> Option<Duration> {
+    /// How long to wait before trying again, or `None` when trying again can't help: Langfuse
+    /// was unreachable or refused with a status `retryable` accepts.
+    fn retry_delay(&self, backoff: Duration, retryable: fn(StatusCode) -> bool) -> Option<Duration> {
         match self {
             Self::Refused {
-                status:
-                    StatusCode::TOO_MANY_REQUESTS
-                    | StatusCode::BAD_GATEWAY
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::GATEWAY_TIMEOUT,
-                retry_after,
-                ..
-            } => Some(retry_after.unwrap_or(backoff)),
+                status, retry_after, ..
+            } if retryable(*status) => Some(retry_after.unwrap_or(backoff)),
             Self::Request(error) if !error.is_builder() => Some(backoff),
             _ => None,
         }
@@ -74,7 +70,7 @@ impl TransportError {
 impl Transport {
     pub(crate) fn new(config: &LangfuseConfig) -> Self {
         Self {
-            endpoint: format!("{}/api/public/otel/v1/traces", config.base_url()),
+            base_url: config.base_url().to_owned(),
             public_key: config.public_key.clone().unwrap_or_default(),
             secret_key: config.secret_key.clone().unwrap_or_default(),
             compression: config.compression,
@@ -82,58 +78,55 @@ impl Transport {
         }
     }
 
-    /// Posts `protobuf`, retrying while Langfuse is unavailable or unreachable and there's time
-    /// left before `deadline`.
-    pub(crate) fn send(&self, protobuf: Vec<u8>, deadline: Instant) -> Result<Accepted, TransportError> {
+    /// Posts an OTLP `protobuf` export, retrying while Langfuse is unavailable or unreachable and
+    /// there's time left before `deadline`.
+    pub(crate) fn send_traces(&self, protobuf: Vec<u8>, deadline: Instant) -> Result<Accepted, TransportError> {
         let body = match self.compression {
             Compression::Gzip => gzip(&protobuf)?,
             Compression::None => protobuf,
         };
 
-        let mut backoff = FIRST_BACKOFF;
-        loop {
-            let error = match self.attempt(body.clone(), deadline) {
-                Ok(accepted) => return Ok(accepted),
-                Err(error) => error,
-            };
-            match error.retry_delay(backoff) {
-                Some(delay) if Instant::now() + delay < deadline => thread::sleep(delay),
-                _ => return Err(error),
+        retrying(deadline, is_unavailable, || {
+            let mut request = self
+                .post("/api/public/otel/v1/traces", deadline)?
+                .header(CONTENT_TYPE, "application/x-protobuf")
+                .header("x-langfuse-ingestion-version", "4");
+            if self.compression == Compression::Gzip {
+                request = request.header(CONTENT_ENCODING, "gzip");
             }
-            backoff *= 2;
-        }
+            Ok(accepted_export(successful(request.body(body.clone()).send()?)?))
+        })
     }
 
-    fn attempt(&self, body: Vec<u8>, deadline: Instant) -> Result<Accepted, TransportError> {
+    /// Posts a JSON array of `scores`, retrying like [`send_traces`](Self::send_traces).
+    pub(crate) fn send_scores(
+        &self,
+        json: Vec<u8>,
+        scores: usize,
+        deadline: Instant,
+    ) -> Result<Accepted, TransportError> {
+        retrying(deadline, is_temporary, || {
+            let request = self
+                .post("/api/public/scores", deadline)?
+                .header(CONTENT_TYPE, "application/json");
+            Ok(accepted_scores(successful(request.body(json.clone()).send()?)?, scores))
+        })
+    }
+
+    /// An authenticated POST to `path` that gives up at `deadline`.
+    fn post(&self, path: &str, deadline: Instant) -> Result<RequestBuilder, TransportError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TransportError::OutOfTime);
         }
 
-        let mut request = self
+        Ok(self
             .client()?
-            .post(&self.endpoint)
+            .post(format!("{}{path}", self.base_url))
             .timeout(remaining)
             .basic_auth(&self.public_key, Some(&self.secret_key))
-            .header(CONTENT_TYPE, "application/x-protobuf")
-            .header("x-langfuse-ingestion-version", "4")
             .header("x-langfuse-sdk-name", "langfuse-laravel-rust")
-            .header("x-langfuse-sdk-version", env!("CARGO_PKG_VERSION"));
-        if self.compression == Compression::Gzip {
-            request = request.header(CONTENT_ENCODING, "gzip");
-        }
-
-        let response = request.body(body).send()?;
-        let status = response.status();
-        if status.is_success() {
-            Ok(accepted(response))
-        } else {
-            Err(TransportError::Refused {
-                status,
-                retry_after: retry_after(&response),
-                body: response.text().unwrap_or_default(),
-            })
-        }
+            .header("x-langfuse-sdk-version", env!("CARGO_PKG_VERSION")))
     }
 
     /// The HTTP client, built on first use: reqwest needs the TLS provider the application
@@ -148,9 +141,60 @@ impl Transport {
     }
 }
 
+/// Makes `attempt` until it succeeds, fails in a way trying again can't help, or the next wait
+/// would end after `deadline`.
+fn retrying<T>(
+    deadline: Instant,
+    retryable: fn(StatusCode) -> bool,
+    mut attempt: impl FnMut() -> Result<T, TransportError>,
+) -> Result<T, TransportError> {
+    let mut backoff = FIRST_BACKOFF;
+    loop {
+        let error = match attempt() {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
+        };
+        match error.retry_delay(backoff, retryable) {
+            Some(delay) if delay < deadline.saturating_duration_since(Instant::now()) => thread::sleep(delay),
+            _ => return Err(error),
+        }
+        backoff = backoff.saturating_mul(2);
+    }
+}
+
+/// Whether Langfuse is overloaded or its gateway couldn't reach it, as OTLP exporters retry.
+fn is_unavailable(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+/// Whether Langfuse is overloaded or failed, as the official SDKs retry scores.
+fn is_temporary(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// `response` when Langfuse answered with success, or why it refused.
+fn successful(response: Response) -> Result<Response, TransportError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+
+    Err(TransportError::Refused {
+        status,
+        retry_after: retry_after(&response),
+        body: response.text().unwrap_or_default(),
+    })
+}
+
 /// What Langfuse reports about an accepted export: an OTLP protobuf response may describe a
 /// partial success, while a JSON or empty body accepts everything.
-fn accepted(response: Response) -> Accepted {
+fn accepted_export(response: Response) -> Accepted {
     let is_protobuf = response
         .headers()
         .get(CONTENT_TYPE)
@@ -169,6 +213,44 @@ fn accepted(response: Response) -> Accepted {
     Accepted {
         rejected: usize::try_from(partial_success.rejected_spans).unwrap_or(0),
         reason: partial_success.error_message,
+    }
+}
+
+/// Langfuse's `207 Multi-Status` answer to a batch of scores it only partly accepted.
+#[derive(Deserialize)]
+struct PartlyAccepted {
+    rejected: usize,
+    errors: Vec<ScoreError>,
+}
+
+#[derive(Deserialize)]
+struct ScoreError {
+    message: String,
+}
+
+/// What Langfuse reports about `scores` it accepted: a `207` lists how many it rejected and why,
+/// while other successes accept everything. A `207` that can't be read counts every score as
+/// rejected.
+fn accepted_scores(response: Response, scores: usize) -> Accepted {
+    if response.status() != StatusCode::MULTI_STATUS {
+        return Accepted::default();
+    }
+
+    let body = response.text().unwrap_or_default();
+    match serde_json::from_str::<PartlyAccepted>(&body) {
+        Ok(answer) => Accepted {
+            rejected: answer.rejected,
+            reason: answer
+                .errors
+                .into_iter()
+                .map(|error| error.message)
+                .collect::<Vec<_>>()
+                .join("; "),
+        },
+        Err(_) => Accepted {
+            rejected: scores,
+            reason: body,
+        },
     }
 }
 
@@ -195,7 +277,7 @@ fn gzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
 impl fmt::Debug for Transport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Transport")
-            .field("endpoint", &self.endpoint)
+            .field("base_url", &self.base_url)
             .field("compression", &self.compression)
             .finish_non_exhaustive()
     }

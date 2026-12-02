@@ -2,9 +2,9 @@ mod support;
 
 use std::time::{Duration, SystemTime};
 
-use langfuse::{Error, FlushReport, Langfuse};
+use langfuse::{Delivery, Error, FlushReport, Langfuse};
 use serde_json::json;
-use support::stub::Stub;
+use support::stub::{Response, Stub};
 use support::{configure, exporting_to, string_attribute};
 
 #[laravel::test]
@@ -198,8 +198,8 @@ async fn a_failed_export_is_reported_not_raised() {
 
     assert_eq!(answer.unwrap(), 7);
     assert_eq!(
-        report,
-        FlushReport {
+        report.observations,
+        Delivery {
             sent: 0,
             failed: 1,
             rejected: 0
@@ -208,12 +208,36 @@ async fn a_failed_export_is_reported_not_raised() {
 
     let _ = langfuse.span("lookup").run(async |_| Ok::<_, Error>(())).await;
     assert_eq!(
-        langfuse.flush().await,
-        FlushReport {
+        langfuse.flush().await.observations,
+        Delivery {
             sent: 1,
             failed: 0,
             rejected: 0
         }
     );
     assert_eq!(stub.wait_for(2).len(), 2);
+}
+
+#[laravel::test]
+async fn exports_do_not_follow_redirects() {
+    let elsewhere = Stub::start();
+    let stub = Stub::responding([
+        Response::status(307).header("location", &format!("{}/api/public/otel/v1/traces", elsewhere.url()))
+    ]);
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    let _ = langfuse.span("lookup").run(async |_| Ok::<_, Error>(())).await;
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.observations,
+        Delivery {
+            sent: 0,
+            failed: 1,
+            rejected: 0
+        }
+    );
+    assert_eq!(stub.requests().len(), 1);
+    assert!(elsewhere.requests().is_empty());
 }

@@ -8,6 +8,7 @@ use crate::config::{LangfuseConfig, TraceLink};
 use crate::ingestion::{FlushReport, Ingestion};
 use crate::mask::Mask;
 use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Scope, TraceAttributes};
+use crate::score::Score;
 
 /// The Langfuse service, resolved from the container with `Inject<Langfuse>`.
 #[derive(Debug)]
@@ -152,8 +153,27 @@ impl Langfuse {
         observation::add_request_wide("tags", TraceAttributes::new().tags(tags));
     }
 
-    /// Exports every finished observation now and reports what happened to the observations
-    /// exported since the last report.
+    /// Sends `score` to Langfuse with the next batch of scores, such as
+    /// `langfuse.score(Score::boolean("thumbs up", true).trace(trace_id))`.
+    ///
+    /// Scores Langfuse wouldn't accept, such as one without a target, are dropped with an error
+    /// log. Scores of traces sampled out by `LANGFUSE_SAMPLE_RATE` are dropped too, decided from
+    /// the trace id as for the trace's observations; scores of sessions are always sent.
+    pub fn score(&self, score: Score) {
+        let Some(score) = score.validated() else {
+            return;
+        };
+        if let Some(ingestion) = score
+            .is_sampled(self.config.sample_rate)
+            .then(|| self.ingestion())
+            .flatten()
+        {
+            score.queue(&ingestion);
+        }
+    }
+
+    /// Sends every finished observation and queued score now and reports what happened to the
+    /// observations and scores sent since the last report.
     pub async fn flush(&self) -> FlushReport {
         let Some(ingestion) = self.ingestion.get().cloned() else {
             return FlushReport::default();

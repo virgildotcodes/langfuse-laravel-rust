@@ -12,6 +12,7 @@ use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use prost::Message;
 
+use super::backlog::Backlog;
 use super::report::Tally;
 use super::transport::Transport;
 
@@ -26,21 +27,25 @@ pub(crate) struct LangfuseSpanExporter {
     timeout: Duration,
     resource: ResourceAttributesWithSchema,
     tally: Arc<Tally>,
+    /// The observations waiting in the processor's queue, which leave it as their batch is
+    /// exported.
+    backlog: Arc<Backlog>,
 }
 
 impl LangfuseSpanExporter {
-    pub(crate) fn new(transport: Transport, timeout: Duration, tally: Arc<Tally>) -> Self {
+    pub(crate) fn new(transport: Transport, timeout: Duration, tally: Arc<Tally>, backlog: Arc<Backlog>) -> Self {
         Self {
             transport,
             timeout,
             resource: ResourceAttributesWithSchema::default(),
             tally,
+            backlog,
         }
     }
 
     fn send(&self, request: Request, deadline: Instant) {
         let observations = request.observations;
-        match self.transport.send(request.export.encode_to_vec(), deadline) {
+        match self.transport.send_traces(request.export.encode_to_vec(), deadline) {
             Ok(accepted) => {
                 let rejected = accepted.rejected.min(observations);
                 if rejected > 0 {
@@ -63,9 +68,9 @@ impl LangfuseSpanExporter {
 
 impl SpanExporter for LangfuseSpanExporter {
     fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
-        let deadline = Instant::now() + self.timeout;
+        self.backlog.release(batch.len());
         for request in requests(group_spans_by_resource_and_scope(batch, &self.resource)) {
-            self.send(request, deadline);
+            self.send(request, Instant::now() + self.timeout);
         }
 
         // Failures are logged and counted above; an error here would only make the processor log

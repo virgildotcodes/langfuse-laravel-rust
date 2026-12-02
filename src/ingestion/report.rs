@@ -1,18 +1,27 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// How many finished observations were exported to Langfuse since the last report.
+/// What happened to the observations and scores sent to Langfuse since the last report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FlushReport {
-    /// Observations Langfuse accepted.
+    /// Finished observations.
+    pub observations: Delivery,
+    /// Scores.
+    pub scores: Delivery,
+}
+
+/// How many items of one kind reached Langfuse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Delivery {
+    /// Items Langfuse accepted.
     pub sent: usize,
-    /// Observations that couldn't be delivered, such as when Langfuse was unreachable or answered
-    /// with an error.
+    /// Items that couldn't be delivered, such as when Langfuse was unreachable or answered with an
+    /// error.
     pub failed: usize,
-    /// Observations Langfuse received but rejected.
+    /// Items Langfuse received but rejected.
     pub rejected: usize,
 }
 
-/// The counts the exporter records as it goes, until they're taken as a report.
+/// The counts a sender records as it goes, until they're taken for a report.
 #[derive(Debug, Default)]
 pub(crate) struct Tally {
     sent: AtomicUsize,
@@ -21,21 +30,21 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
-    pub(crate) fn sent(&self, observations: usize) {
-        self.sent.fetch_add(observations, Ordering::Relaxed);
+    pub(crate) fn sent(&self, items: usize) {
+        self.sent.fetch_add(items, Ordering::Relaxed);
     }
 
-    pub(crate) fn failed(&self, observations: usize) {
-        self.failed.fetch_add(observations, Ordering::Relaxed);
+    pub(crate) fn failed(&self, items: usize) {
+        self.failed.fetch_add(items, Ordering::Relaxed);
     }
 
-    pub(crate) fn rejected(&self, observations: usize) {
-        self.rejected.fetch_add(observations, Ordering::Relaxed);
+    pub(crate) fn rejected(&self, items: usize) {
+        self.rejected.fetch_add(items, Ordering::Relaxed);
     }
 
     /// The counts since the last report, starting the next report from zero.
-    pub(crate) fn take(&self) -> FlushReport {
-        FlushReport {
+    pub(crate) fn take(&self) -> Delivery {
+        Delivery {
             sent: self.sent.swap(0, Ordering::Relaxed),
             failed: self.failed.swap(0, Ordering::Relaxed),
             rejected: self.rejected.swap(0, Ordering::Relaxed),

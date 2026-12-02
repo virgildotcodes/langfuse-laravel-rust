@@ -34,6 +34,7 @@ pub struct Response {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    delay: Duration,
 }
 
 impl Response {
@@ -48,7 +49,14 @@ impl Response {
             status,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: body.into(),
+            delay: Duration::ZERO,
         }
+    }
+
+    /// The same response, sent `delay` after the request arrives. Later requests wait their turn.
+    pub fn after(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
@@ -143,6 +151,7 @@ impl State {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Response::status(200));
+        thread::sleep(response.delay);
         let mut head = format!("HTTP/1.1 {} Scripted\r\n", response.status);
         for (name, value) in &response.headers {
             head.push_str(&format!("{name}: {value}\r\n"));
@@ -224,6 +233,11 @@ impl Request {
             [value] => Some(value),
             ref values => panic!("expected one `{name}` header, got {values:?}"),
         }
+    }
+
+    /// The JSON body.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body).expect("the body isn't JSON")
     }
 
     /// The OTLP export in the body, decompressed when it was gzipped.

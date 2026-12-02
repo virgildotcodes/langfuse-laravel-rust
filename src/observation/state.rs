@@ -16,6 +16,7 @@ use super::kind::{Generation, Kind};
 use super::scope::{Parent, Scope, host_span};
 use crate::ingestion::Ingestion;
 use crate::mask::Mask;
+use crate::score::Score;
 
 /// An open observation, handed to the work it observes.
 ///
@@ -199,6 +200,34 @@ impl<T> Observation<T> {
         self.update(|state| state.details.add_trace_attributes(attributes));
     }
 
+    /// The hex id of the trace this observation belongs to.
+    pub fn trace_id(&self) -> String {
+        self.ids().trace_id.to_string()
+    }
+
+    /// The observation's hex id.
+    pub fn id(&self) -> String {
+        self.ids().span_id.to_string()
+    }
+
+    /// Sends `score`, such as an evaluator's grade, as a score of this observation. It's dropped
+    /// when the trace isn't exported, such as when it's sampled out.
+    pub fn score(&self, score: Score) {
+        self.send_score(score.observation(self.trace_id(), self.id()));
+    }
+
+    /// Sends `score`, such as a user's feedback, as a score of this observation's trace, like
+    /// [`score`](Self::score).
+    pub fn score_trace(&self, score: Score) {
+        self.send_score(score.trace(self.trace_id()));
+    }
+
+    fn send_score(&self, score: Score) {
+        if let (Some(score), Some(ingestion)) = (score.validated(), &self.ingestion) {
+            score.queue(ingestion);
+        }
+    }
+
     /// Records that something happened, such as a cache miss, as a child of this observation.
     pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
         event(
@@ -212,6 +241,10 @@ impl<T> Observation<T> {
     /// The scope observations started inside this one nest under.
     pub(crate) fn scope(&self) -> Scope {
         self.scope.clone()
+    }
+
+    fn ids(&self) -> Parent {
+        self.scope.parent.expect("an observation is the parent of its scope")
     }
 
     /// Ends the observation now and exports it, unless it has already ended.
@@ -376,7 +409,7 @@ pub(crate) fn event(
 
 /// Whether a trace is exported at `rate`, decided from its id as OTel's `TraceIdRatioBased`
 /// sampler decides, so every process that samples the trace by its id makes the same decision.
-fn is_sampled(trace_id: TraceId, rate: f64) -> bool {
+pub(crate) fn is_sampled(trace_id: TraceId, rate: f64) -> bool {
     if rate >= 1.0 {
         return true;
     }
