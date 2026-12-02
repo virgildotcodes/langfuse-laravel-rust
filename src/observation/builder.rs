@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::kind::{Generation, Kind};
+use super::scope::Scope;
 use super::state::{Model, Observation, payload};
 use crate::client::Langfuse;
 
@@ -41,12 +42,20 @@ impl<'a, T> ObservationBuilder<'a, T> {
         self
     }
 
-    /// Runs `work` inside the observation, which ends when `work` returns. The result is returned
-    /// unchanged; recording it never fails the work.
+    /// Runs `work` inside the observation, which ends when `work` returns. Observations started
+    /// while `work` runs, including in tasks spawned with [`Langfuse::carry`], nest under this one.
+    /// The result is returned unchanged; recording it never fails the work.
     pub async fn run<R, E: Display>(self, work: impl AsyncFnOnce(&Observation<T>) -> Result<R, E>) -> Result<R, E> {
-        let observation = Observation::start(self.kind, self.name, self.input, self.model);
-        let result = work(&observation).await;
-        self.langfuse.finish(observation);
+        let observation = Observation::start(
+            self.langfuse.ingestion(),
+            Scope::current(),
+            self.kind,
+            self.name,
+            self.input,
+            self.model,
+        );
+        let result = observation.scope().enter(work(&observation)).await;
+        observation.end();
         result
     }
 }

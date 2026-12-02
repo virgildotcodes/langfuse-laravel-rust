@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use laravel::time::Timestamp;
@@ -12,6 +12,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::kind::{Generation, Kind};
+use super::scope::Scope;
+use crate::ingestion::Ingestion;
 
 /// An open observation, handed to the work it observes.
 ///
@@ -19,6 +21,7 @@ use super::kind::{Generation, Kind};
 #[derive(Debug)]
 pub struct Observation<T = ()> {
     state: Mutex<State>,
+    ingestion: Option<Arc<Ingestion>>,
     marker: PhantomData<T>,
 }
 
@@ -78,22 +81,19 @@ impl Model {
 }
 
 impl<T> Observation<T> {
-    /// Starts an observation in a new trace, with the ids it's exported under.
-    pub(crate) fn start(kind: Kind, name: Cow<'static, str>, input: Option<Value>, model: Model) -> Self {
-        let ids = RandomIdGenerator::default();
-
+    /// Starts an observation under `parent`, or in a new trace, with the ids it's exported under.
+    /// Without `ingestion` nothing it records is exported.
+    pub(crate) fn start(
+        ingestion: Option<Arc<Ingestion>>,
+        parent: Option<Scope>,
+        kind: Kind,
+        name: Cow<'static, str>,
+        input: Option<Value>,
+        model: Model,
+    ) -> Self {
         Self {
-            state: Mutex::new(State {
-                kind,
-                name,
-                trace_id: ids.new_trace_id(),
-                span_id: ids.new_span_id(),
-                parent: None,
-                start_time: SystemTime::now(),
-                input,
-                output: None,
-                model,
-            }),
+            state: Mutex::new(State::new(parent, kind, name, input, model)),
+            ingestion,
             marker: PhantomData,
         }
     }
@@ -105,33 +105,77 @@ impl<T> Observation<T> {
         }
     }
 
-    /// Ends the observation now, as the span Langfuse receives.
-    pub(crate) fn end(self) -> SpanData {
-        let state = self.state.into_inner().unwrap_or_else(PoisonError::into_inner);
+    /// Records that something happened, such as a cache miss, as a child of this observation.
+    pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
+        if let Some(ingestion) = &self.ingestion {
+            event(ingestion, Some(self.scope()), name.into(), input);
+        }
+    }
 
-        let mut attributes = vec![KeyValue::new("langfuse.observation.type", state.kind.as_str())];
-        if let Some(input) = state.input {
+    /// The scope observations started inside this one nest under.
+    pub(crate) fn scope(&self) -> Scope {
+        let state = self.state();
+        Scope {
+            trace_id: state.trace_id,
+            span_id: state.span_id,
+        }
+    }
+
+    /// Ends the observation now and exports it.
+    pub(crate) fn end(self) {
+        let state = self.state.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ingestion) = self.ingestion {
+            ingestion.export(state.into_span(SystemTime::now()));
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    fn new(parent: Option<Scope>, kind: Kind, name: Cow<'static, str>, input: Option<Value>, model: Model) -> Self {
+        let ids = RandomIdGenerator::default();
+
+        Self {
+            kind,
+            name,
+            trace_id: parent.map_or_else(|| ids.new_trace_id(), |parent| parent.trace_id),
+            span_id: ids.new_span_id(),
+            parent: parent.map(|parent| parent.span_id),
+            start_time: SystemTime::now(),
+            input,
+            output: None,
+            model,
+        }
+    }
+
+    /// The span Langfuse receives for the observation, ended at `end_time`.
+    fn into_span(self, end_time: SystemTime) -> SpanData {
+        let mut attributes = vec![KeyValue::new("langfuse.observation.type", self.kind.as_str())];
+        if let Some(input) = self.input {
             attributes.push(KeyValue::new("langfuse.observation.input", input.to_string()));
         }
-        if let Some(output) = state.output {
+        if let Some(output) = self.output {
             attributes.push(KeyValue::new("langfuse.observation.output", output.to_string()));
         }
-        attributes.extend(state.model.attributes());
+        attributes.extend(self.model.attributes());
 
         SpanData {
             span_context: SpanContext::new(
-                state.trace_id,
-                state.span_id,
+                self.trace_id,
+                self.span_id,
                 TraceFlags::SAMPLED,
                 false,
                 TraceState::default(),
             ),
-            parent_span_id: state.parent.unwrap_or(SpanId::INVALID),
+            parent_span_id: self.parent.unwrap_or(SpanId::INVALID),
             parent_span_is_remote: false,
             span_kind: SpanKind::Internal,
-            name: state.name,
-            start_time: state.start_time,
-            end_time: SystemTime::now(),
+            name: self.name,
+            start_time: self.start_time,
+            end_time,
             attributes,
             dropped_attributes_count: 0,
             events: SpanEvents::default(),
@@ -142,10 +186,13 @@ impl<T> Observation<T> {
                 .build(),
         }
     }
+}
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+/// Exports an event, which happens at one instant, under `parent` or in a new trace.
+pub(crate) fn event(ingestion: &Ingestion, parent: Option<Scope>, name: Cow<'static, str>, input: impl Serialize) {
+    let event = State::new(parent, Kind::Event, name, payload(input), Model::default());
+    let time = event.start_time;
+    ingestion.export(event.into_span(time));
 }
 
 impl Observation<Generation> {

@@ -1,9 +1,12 @@
 use std::borrow::Cow;
+use std::future::Future;
 use std::sync::{Arc, OnceLock};
+
+use serde::Serialize;
 
 use crate::config::LangfuseConfig;
 use crate::ingestion::{FlushReport, Ingestion};
-use crate::observation::{Generation, Kind, Observation, ObservationBuilder};
+use crate::observation::{self, Generation, Kind, ObservationBuilder, Scope};
 
 /// The Langfuse service, resolved from the container with `Inject<Langfuse>`.
 #[derive(Debug)]
@@ -60,6 +63,50 @@ impl Langfuse {
         ObservationBuilder::new(self, Kind::Embedding, name.into())
     }
 
+    /// An observation of an agent deciding which steps to take, such as calling tools and models.
+    pub fn agent(&self, name: impl Into<Cow<'static, str>>) -> ObservationBuilder<'_> {
+        ObservationBuilder::new(self, Kind::Agent, name.into())
+    }
+
+    /// An observation of a tool call, such as an API request an agent makes.
+    pub fn tool(&self, name: impl Into<Cow<'static, str>>) -> ObservationBuilder<'_> {
+        ObservationBuilder::new(self, Kind::Tool, name.into())
+    }
+
+    /// An observation of a chain of steps that pass their results along.
+    pub fn chain(&self, name: impl Into<Cow<'static, str>>) -> ObservationBuilder<'_> {
+        ObservationBuilder::new(self, Kind::Chain, name.into())
+    }
+
+    /// An observation of retrieving context, such as a vector store query.
+    pub fn retriever(&self, name: impl Into<Cow<'static, str>>) -> ObservationBuilder<'_> {
+        ObservationBuilder::new(self, Kind::Retriever, name.into())
+    }
+
+    /// An observation of a check that guards against harmful input or output.
+    pub fn guardrail(&self, name: impl Into<Cow<'static, str>>) -> ObservationBuilder<'_> {
+        ObservationBuilder::new(self, Kind::Guardrail, name.into())
+    }
+
+    /// An observation of judging another observation's output.
+    pub fn evaluator(&self, name: impl Into<Cow<'static, str>>) -> ObservationBuilder<'_> {
+        ObservationBuilder::new(self, Kind::Evaluator, name.into())
+    }
+
+    /// Records that something happened at one instant, nested under the current observation.
+    pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
+        if let Some(ingestion) = self.ingestion() {
+            observation::event(&ingestion, Scope::current(), name.into(), input);
+        }
+    }
+
+    /// `future` nested under the current observation wherever it runs. Tasks don't inherit the
+    /// current observation, so wrap spawned work: `laravel::task::spawn(langfuse.carry(work))`.
+    /// Observations in a spawned task that isn't carried start a new trace.
+    pub fn carry<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        observation::carry(future)
+    }
+
     /// Exports every finished observation now and reports what happened to the observations
     /// exported since the last report.
     pub async fn flush(&self) -> FlushReport {
@@ -72,15 +119,12 @@ impl Langfuse {
             .unwrap_or_default()
     }
 
-    /// Ends `observation` and exports it when tracing is enabled.
-    pub(crate) fn finish<T>(&self, observation: Observation<T>) {
-        if self.is_tracing_enabled() {
-            self.ingestion().export(observation.end());
-        }
-    }
-
-    fn ingestion(&self) -> &Ingestion {
-        self.ingestion
-            .get_or_init(|| Arc::new(Ingestion::start(&self.config, &self.service_name)))
+    /// Where finished observations go, started on first use, or `None` when tracing is disabled.
+    pub(crate) fn ingestion(&self) -> Option<Arc<Ingestion>> {
+        self.is_tracing_enabled().then(|| {
+            self.ingestion
+                .get_or_init(|| Arc::new(Ingestion::start(&self.config, &self.service_name)))
+                .clone()
+        })
     }
 }

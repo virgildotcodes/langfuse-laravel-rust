@@ -1,7 +1,10 @@
 mod builder;
 mod kind;
+mod scope;
 mod state;
 
 pub use builder::ObservationBuilder;
 pub use kind::{Generation, Kind};
+pub(crate) use scope::{Scope, carry};
 pub use state::Observation;
+pub(crate) use state::event;
