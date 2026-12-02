@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
@@ -17,6 +18,8 @@ pub struct Langfuse {
     service_name: String,
     mask: Mask,
     ingestion: OnceLock<Arc<Ingestion>>,
+    /// Whether [`shutdown`](Self::shutdown) was called, after which nothing more is sent.
+    shut_down: AtomicBool,
 }
 
 impl Langfuse {
@@ -26,13 +29,14 @@ impl Langfuse {
             service_name,
             mask,
             ingestion: OnceLock::new(),
+            shut_down: AtomicBool::new(false),
         }
     }
 
     /// Whether observations are exported to Langfuse: both keys are set and
     /// `LANGFUSE_TRACING_ENABLED` isn't `false`.
     pub fn is_tracing_enabled(&self) -> bool {
-        self.is_api_enabled() && self.config.tracing_enabled
+        self.config.is_tracing_enabled()
     }
 
     /// Whether the Langfuse API, such as prompt management, can be called: both keys are set.
@@ -184,6 +188,20 @@ impl Langfuse {
             .unwrap_or_default()
     }
 
+    /// Sends every finished observation and queued score, waiting up to 5 seconds, and stops
+    /// sending: observations and scores recorded afterwards are dropped.
+    ///
+    /// Dropping the application does the same, including after its async runtime has shut down,
+    /// so only call this to deliver everything before then.
+    pub async fn shutdown(&self) {
+        self.shut_down.store(true, Ordering::Relaxed);
+        let Some(ingestion) = self.ingestion.get().cloned() else {
+            return;
+        };
+
+        let _ = tokio::task::spawn_blocking(move || ingestion.shutdown()).await;
+    }
+
     /// The details an observation of `kind` starts with, before its builder's settings.
     pub(crate) fn details(&self, kind: Kind, name: Cow<'static, str>) -> Details {
         let mut details = Details::new(kind, name);
@@ -192,9 +210,10 @@ impl Langfuse {
         details
     }
 
-    /// Where finished observations go, started on first use, or `None` when tracing is disabled.
+    /// Where finished observations go, started on first use, or `None` after shutting down or
+    /// when tracing is disabled.
     pub(crate) fn ingestion(&self) -> Option<Arc<Ingestion>> {
-        self.is_tracing_enabled().then(|| {
+        (!self.shut_down.load(Ordering::Relaxed) && self.is_tracing_enabled()).then(|| {
             self.ingestion
                 .get_or_init(|| Arc::new(Ingestion::start(&self.config, &self.service_name, self.mask.clone())))
                 .clone()

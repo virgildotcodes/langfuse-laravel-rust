@@ -1,7 +1,6 @@
 use std::future::{self, Future};
 use std::mem;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
@@ -24,28 +23,28 @@ const MAX_REQUEST_BYTES: usize = 4_000_000;
 #[derive(Debug)]
 pub(crate) struct LangfuseSpanExporter {
     transport: Transport,
-    timeout: Duration,
     resource: ResourceAttributesWithSchema,
     tally: Arc<Tally>,
     /// The observations waiting in the processor's queue, which leave it as their batch is
     /// exported.
     backlog: Arc<Backlog>,
+    progress: Arc<Progress>,
 }
 
 impl LangfuseSpanExporter {
-    pub(crate) fn new(transport: Transport, timeout: Duration, tally: Arc<Tally>, backlog: Arc<Backlog>) -> Self {
+    pub(crate) fn new(transport: Transport, tally: Arc<Tally>, backlog: Arc<Backlog>, progress: Arc<Progress>) -> Self {
         Self {
             transport,
-            timeout,
             resource: ResourceAttributesWithSchema::default(),
             tally,
             backlog,
+            progress,
         }
     }
 
-    fn send(&self, request: Request, deadline: Instant) {
+    fn send(&self, request: Request) {
         let observations = request.observations;
-        match self.transport.send_traces(request.export.encode_to_vec(), deadline) {
+        match self.transport.send_traces(request.export.encode_to_vec()) {
             Ok(accepted) => {
                 let rejected = accepted.rejected.min(observations);
                 if rejected > 0 {
@@ -68,10 +67,12 @@ impl LangfuseSpanExporter {
 
 impl SpanExporter for LangfuseSpanExporter {
     fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
-        self.backlog.release(batch.len());
+        let observations = batch.len();
+        self.backlog.release(observations);
         for request in requests(group_spans_by_resource_and_scope(batch, &self.resource)) {
-            self.send(request, Instant::now() + self.timeout);
+            self.send(request);
         }
+        self.progress.exported(observations);
 
         // Failures are logged and counted above; an error here would only make the processor log
         // them again, at error level.
@@ -80,6 +81,49 @@ impl SpanExporter for LangfuseSpanExporter {
 
     fn set_resource(&mut self, resource: &Resource) {
         self.resource = resource.into();
+    }
+}
+
+/// How many observations were handed to the processor and how many of those the exporter has
+/// finished with, so a flush can wait for the ones queued before it.
+#[derive(Debug, Default)]
+pub(crate) struct Progress {
+    counts: Mutex<Counts>,
+    exported: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    queued: usize,
+    exported: usize,
+}
+
+impl Progress {
+    /// Counts an observation the processor has queued.
+    pub(crate) fn queue(&self) {
+        self.counts().queued += 1;
+    }
+
+    /// How many observations the processor has queued so far.
+    pub(crate) fn queued(&self) -> usize {
+        self.counts().queued
+    }
+
+    /// Waits until the first `queued` observations were sent, rejected or given up on.
+    pub(crate) fn wait_for(&self, queued: usize) {
+        let counts = self
+            .exported
+            .wait_while(self.counts(), |counts| counts.exported < queued);
+        drop(counts.unwrap_or_else(PoisonError::into_inner));
+    }
+
+    fn exported(&self, observations: usize) {
+        self.counts().exported += observations;
+        self.exported.notify_all();
+    }
+
+    fn counts(&self) -> MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

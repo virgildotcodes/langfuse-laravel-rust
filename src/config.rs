@@ -120,6 +120,11 @@ impl LangfuseConfig {
         self.public_key.is_some() && self.secret_key.is_some()
     }
 
+    /// Whether observations are exported: both keys are set and tracing isn't switched off.
+    pub(crate) fn is_tracing_enabled(&self) -> bool {
+        self.has_keys() && self.tracing_enabled
+    }
+
     /// The Langfuse server, without a trailing slash.
     pub(crate) fn base_url(&self) -> &str {
         self.base_url.trim_end_matches('/')

@@ -267,3 +267,30 @@ async fn every_request_of_a_split_batch_has_the_whole_timeout_when_langfuse_is_s
     let sent: Vec<_> = stub.requests().iter().flat_map(span_names).collect();
     assert_eq!(sent, ["first", "second", "third"]);
 }
+
+#[laravel::test]
+async fn flushing_waits_for_every_queued_observation_when_langfuse_is_slow() {
+    // Eight requests of 700 ms each outlast both the timeout and the processor's own 5 s wait.
+    let slow = Response::status(200).after(Duration::from_millis(700));
+    let stub = Stub::responding(std::iter::repeat_n(slow, 8));
+    let app = exporting_to(&stub)
+        .with_env("LANGFUSE_FLUSH_AT", "1")
+        .with_env("LANGFUSE_TIMEOUT", "1")
+        .create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    for _ in 0..8 {
+        finish_span(&langfuse, "lookup", "question".to_owned()).await;
+    }
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.observations,
+        Delivery {
+            sent: 8,
+            failed: 0,
+            rejected: 0
+        }
+    );
+    assert_eq!(stub.requests().len(), 8);
+}

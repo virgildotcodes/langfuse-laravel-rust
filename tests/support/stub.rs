@@ -26,6 +26,8 @@ struct State {
     requests: Mutex<Vec<Request>>,
     arrived: Condvar,
     responses: Mutex<VecDeque<Response>>,
+    /// The connections of stalled requests, held open without an answer.
+    stalled: Mutex<Vec<TcpStream>>,
 }
 
 /// A scripted answer to one request.
@@ -34,6 +36,7 @@ pub struct Response {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    stalled: bool,
     delay: Duration,
 }
 
@@ -49,7 +52,16 @@ impl Response {
             status,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: body.into(),
+            stalled: false,
             delay: Duration::ZERO,
+        }
+    }
+
+    /// No answer at all: the stub reads the request and holds the connection open.
+    pub fn stalled() -> Self {
+        Self {
+            stalled: true,
+            ..Self::status(200)
         }
     }
 
@@ -151,6 +163,11 @@ impl State {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Response::status(200));
+        if response.stalled {
+            self.stalled.lock().unwrap().push(stream);
+            return;
+        }
+
         thread::sleep(response.delay);
         let mut head = format!("HTTP/1.1 {} Scripted\r\n", response.status);
         for (name, value) in &response.headers {

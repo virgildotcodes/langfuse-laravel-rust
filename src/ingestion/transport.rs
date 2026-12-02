@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,10 @@ pub(crate) struct Transport {
     public_key: String,
     secret_key: String,
     compression: Compression,
+    /// How long a request may take, retries included.
+    timeout: Duration,
+    /// When shutting down gives up, once it has started, after which no request or retry starts.
+    shutdown_deadline: Arc<OnceLock<Instant>>,
     client: OnceLock<Client>,
 }
 
@@ -68,25 +72,29 @@ impl TransportError {
 }
 
 impl Transport {
-    pub(crate) fn new(config: &LangfuseConfig) -> Self {
+    /// A transport that starts nothing more once `shutdown_deadline` is set and has passed.
+    pub(crate) fn new(config: &LangfuseConfig, shutdown_deadline: Arc<OnceLock<Instant>>) -> Self {
         Self {
             base_url: config.base_url().to_owned(),
             public_key: config.public_key.clone().unwrap_or_default(),
             secret_key: config.secret_key.clone().unwrap_or_default(),
             compression: config.compression,
+            timeout: config.timeout,
+            shutdown_deadline,
             client: OnceLock::new(),
         }
     }
 
     /// Posts an OTLP `protobuf` export, retrying while Langfuse is unavailable or unreachable and
-    /// there's time left before `deadline`.
-    pub(crate) fn send_traces(&self, protobuf: Vec<u8>, deadline: Instant) -> Result<Accepted, TransportError> {
+    /// there's time left.
+    pub(crate) fn send_traces(&self, protobuf: Vec<u8>) -> Result<Accepted, TransportError> {
+        let deadline = Instant::now() + self.timeout;
         let body = match self.compression {
             Compression::Gzip => gzip(&protobuf)?,
             Compression::None => protobuf,
         };
 
-        retrying(deadline, is_unavailable, || {
+        self.retrying(deadline, is_unavailable, || {
             let mut request = self
                 .post("/api/public/otel/v1/traces", deadline)?
                 .header(CONTENT_TYPE, "application/x-protobuf")
@@ -99,13 +107,9 @@ impl Transport {
     }
 
     /// Posts a JSON array of `scores`, retrying like [`send_traces`](Self::send_traces).
-    pub(crate) fn send_scores(
-        &self,
-        json: Vec<u8>,
-        scores: usize,
-        deadline: Instant,
-    ) -> Result<Accepted, TransportError> {
-        retrying(deadline, is_temporary, || {
+    pub(crate) fn send_scores(&self, json: Vec<u8>, scores: usize) -> Result<Accepted, TransportError> {
+        let deadline = Instant::now() + self.timeout;
+        self.retrying(deadline, is_temporary, || {
             let request = self
                 .post("/api/public/scores", deadline)?
                 .header(CONTENT_TYPE, "application/json");
@@ -113,9 +117,33 @@ impl Transport {
         })
     }
 
-    /// An authenticated POST to `path` that gives up at `deadline`.
+    /// Makes `attempt` until it succeeds, fails in a way trying again can't help, or the next wait
+    /// would end after the request [gives up](Self::gives_up_at).
+    fn retrying<T>(
+        &self,
+        deadline: Instant,
+        retryable: fn(StatusCode) -> bool,
+        mut attempt: impl FnMut() -> Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
+        let mut backoff = FIRST_BACKOFF;
+        loop {
+            let error = match attempt() {
+                Ok(answer) => return Ok(answer),
+                Err(error) => error,
+            };
+            let remaining = self.gives_up_at(deadline).saturating_duration_since(Instant::now());
+            match error.retry_delay(backoff, retryable) {
+                Some(delay) if delay < remaining => thread::sleep(delay),
+                _ => return Err(error),
+            }
+            backoff = backoff.saturating_mul(2);
+        }
+    }
+
+    /// An authenticated POST to `path` for a request that [gives up](Self::gives_up_at) by
+    /// `deadline`.
     fn post(&self, path: &str, deadline: Instant) -> Result<RequestBuilder, TransportError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = self.gives_up_at(deadline).saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TransportError::OutOfTime);
         }
@@ -129,6 +157,14 @@ impl Transport {
             .header("x-langfuse-sdk-version", env!("CARGO_PKG_VERSION")))
     }
 
+    /// When a request due to give up at `deadline` does: then, or at the shutdown deadline once
+    /// shutting down has started, even for a request that started before.
+    fn gives_up_at(&self, deadline: Instant) -> Instant {
+        self.shutdown_deadline
+            .get()
+            .map_or(deadline, |&shutdown| deadline.min(shutdown))
+    }
+
     /// The HTTP client, built on first use: reqwest needs the TLS provider the application
     /// installs, and a blocking client can't be built inside an async runtime.
     fn client(&self) -> Result<&Client, TransportError> {
@@ -138,27 +174,6 @@ impl Transport {
 
         let client = Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
         Ok(self.client.get_or_init(|| client))
-    }
-}
-
-/// Makes `attempt` until it succeeds, fails in a way trying again can't help, or the next wait
-/// would end after `deadline`.
-fn retrying<T>(
-    deadline: Instant,
-    retryable: fn(StatusCode) -> bool,
-    mut attempt: impl FnMut() -> Result<T, TransportError>,
-) -> Result<T, TransportError> {
-    let mut backoff = FIRST_BACKOFF;
-    loop {
-        let error = match attempt() {
-            Ok(answer) => return Ok(answer),
-            Err(error) => error,
-        };
-        match error.retry_delay(backoff, retryable) {
-            Some(delay) if delay < deadline.saturating_duration_since(Instant::now()) => thread::sleep(delay),
-            _ => return Err(error),
-        }
-        backoff = backoff.saturating_mul(2);
     }
 }
 

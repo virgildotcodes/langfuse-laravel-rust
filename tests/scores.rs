@@ -483,3 +483,34 @@ async fn scores_do_not_follow_redirects() {
     assert_eq!(score_requests(&stub).len(), 1);
     assert!(elsewhere.requests().is_empty());
 }
+
+#[laravel::test]
+async fn every_batch_has_the_whole_timeout_when_langfuse_is_slow() {
+    // Batches of 100 sent as they fill up, then by the flush, or all three by the flush.
+    for flush_at in ["100", "512"] {
+        let slow = Response::status(202).after(Duration::from_millis(600));
+        let stub = Stub::responding(std::iter::repeat_n(slow, 3));
+        let app = exporting_to(&stub)
+            .with_env("LANGFUSE_FLUSH_AT", flush_at)
+            .with_env("LANGFUSE_FLUSH_INTERVAL", "3600")
+            .with_env("LANGFUSE_TIMEOUT", "1")
+            .create();
+        let langfuse = app.resolve::<Langfuse>().await;
+
+        for _ in 0..250 {
+            langfuse.score(Score::numeric("helpfulness", 0.9).trace(TRACE_ID));
+        }
+        let report = langfuse.flush().await;
+
+        assert_eq!(
+            report.scores,
+            Delivery {
+                sent: 250,
+                failed: 0,
+                rejected: 0
+            },
+            "LANGFUSE_FLUSH_AT={flush_at}"
+        );
+        assert_eq!(batch_sizes(&stub), [100, 100, 50], "LANGFUSE_FLUSH_AT={flush_at}");
+    }
+}

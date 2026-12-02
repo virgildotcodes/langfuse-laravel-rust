@@ -1,7 +1,7 @@
 use std::mem;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -23,6 +23,8 @@ pub(crate) struct Scores {
     /// The worker, until the first score starts it on its own thread.
     idle: Mutex<Option<Worker>>,
     commands: OnceLock<Sender<Command>>,
+    /// The worker's thread, until it's joined at shutdown.
+    thread: Mutex<Option<JoinHandle<()>>>,
     /// The scores queued and not yet being sent.
     backlog: Arc<Backlog>,
     tally: Arc<Tally>,
@@ -30,23 +32,26 @@ pub(crate) struct Scores {
 
 enum Command {
     Score(Value),
-    /// Send every queued score, giving up at `deadline`, then answer on `done`.
+    /// Send every queued score, then answer on `done`.
     Flush {
-        deadline: Instant,
+        done: SyncSender<()>,
+    },
+    /// Send every queued score, before shutting down gives up, answer on `done` and stop.
+    Shutdown {
         done: SyncSender<()>,
     },
 }
 
 impl Scores {
-    /// Scores sent in batches, with at most `queue_size` queued at a time.
-    pub(crate) fn new(config: &LangfuseConfig, queue_size: usize) -> Self {
+    /// Scores sent in batches, with at most `queue_size` queued at a time, and none once
+    /// `shutdown_deadline` is set and has passed.
+    pub(crate) fn new(config: &LangfuseConfig, queue_size: usize, shutdown_deadline: Arc<OnceLock<Instant>>) -> Self {
         let tally = Arc::new(Tally::default());
         let backlog = Arc::new(Backlog::new("scores", queue_size));
         let worker = Worker {
-            transport: Transport::new(config),
+            transport: Transport::new(config, shutdown_deadline),
             flush_at: config.flush_at,
             flush_interval: config.flush_interval,
-            timeout: config.timeout,
             backlog: backlog.clone(),
             tally: tally.clone(),
         };
@@ -54,6 +59,7 @@ impl Scores {
         Self {
             idle: Mutex::new(Some(worker)),
             commands: OnceLock::new(),
+            thread: Mutex::new(None),
             backlog,
             tally,
         }
@@ -74,12 +80,34 @@ impl Scores {
         }
     }
 
-    /// Asks the worker to send every queued score, giving up at `deadline`. The answer arrives
-    /// once it has; there's none when no score was ever queued.
-    pub(crate) fn flush(&self, deadline: Instant) -> Option<Receiver<()>> {
+    /// Asks the worker to send every queued score. The answer arrives once it has, which takes
+    /// no longer than `LANGFUSE_TIMEOUT` for each batch queued ahead of it; there's none when no
+    /// score was ever queued.
+    pub(crate) fn flush(&self) -> Option<Receiver<()>> {
         let (done, flushed) = mpsc::sync_channel(1);
-        self.commands.get()?.send(Command::Flush { deadline, done }).ok()?;
+        self.commands.get()?.send(Command::Flush { done }).ok()?;
         Some(flushed)
+    }
+
+    /// Asks the worker to send every queued score, before the shutdown deadline, and stop. Scores
+    /// queued later are dropped. Wait for it with [`join`](Self::join).
+    pub(crate) fn shutdown(&self) -> Option<Receiver<()>> {
+        let (done, stopped) = mpsc::sync_channel(1);
+        self.commands.get()?.send(Command::Shutdown { done }).ok()?;
+        Some(stopped)
+    }
+
+    /// Waits until `deadline` for the worker to stop after [`shutdown`](Self::shutdown). A worker
+    /// still sending then is left to finish on its own.
+    pub(crate) fn join(&self, stopped: Receiver<()>, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if stopped.recv_timeout(remaining).is_err() {
+            tracing::warn!(target: "langfuse", "pending scores couldn't be sent before shutting down");
+            return;
+        }
+        if let Some(thread) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = thread.join();
+        }
     }
 
     /// What happened to the scores sent since the last report.
@@ -94,8 +122,11 @@ impl Scores {
             let started = thread::Builder::new()
                 .name("langfuse-scores".to_owned())
                 .spawn(move || worker.run(received));
-            if let Err(error) = started {
-                tracing::warn!(target: "langfuse", "scores can't be sent, as their thread couldn't start: {error}");
+            match started {
+                Ok(thread) => *self.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread),
+                Err(error) => {
+                    tracing::warn!(target: "langfuse", "scores can't be sent, as their thread couldn't start: {error}");
+                }
             }
         }
         commands
@@ -109,7 +140,6 @@ struct Worker {
     flush_at: usize,
     /// How long a score waits for others to share its batch.
     flush_interval: Duration,
-    timeout: Duration,
     backlog: Arc<Backlog>,
     tally: Arc<Tally>,
 }
@@ -130,32 +160,39 @@ impl Worker {
                     queued.push(score);
                     due.get_or_insert_with(|| Instant::now() + self.flush_interval);
                     if queued.len() >= self.flush_at {
-                        self.send(mem::take(&mut queued), Instant::now() + self.timeout);
+                        self.send(mem::take(&mut queued));
                         due = None;
                     }
                 }
-                Ok(Command::Flush { deadline, done }) => {
-                    self.send(mem::take(&mut queued), deadline);
+                Ok(Command::Flush { done }) => {
+                    self.send(mem::take(&mut queued));
                     due = None;
                     let _ = done.send(());
                 }
+                Ok(Command::Shutdown { done }) => {
+                    self.send(mem::take(&mut queued));
+                    let _ = done.send(());
+                    return;
+                }
                 Err(RecvTimeoutError::Timeout) => {
-                    self.send(mem::take(&mut queued), Instant::now() + self.timeout);
+                    self.send(mem::take(&mut queued));
                     due = None;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    self.send(mem::take(&mut queued), Instant::now() + self.timeout);
+                    self.send(mem::take(&mut queued));
                     return;
                 }
             }
         }
     }
 
-    fn send(&self, scores: Vec<Value>, deadline: Instant) {
+    /// Sends `scores` in batches, each given `LANGFUSE_TIMEOUT` from when it starts, and none past
+    /// the shutdown deadline once shutting down.
+    fn send(&self, scores: Vec<Value>) {
         self.backlog.release(scores.len());
         for batch in batches(scores) {
             let scores = batch.scores;
-            match self.transport.send_scores(batch.json, scores, deadline) {
+            match self.transport.send_scores(batch.json, scores) {
                 Ok(accepted) => {
                     let rejected = accepted.rejected.min(scores);
                     if rejected > 0 {
