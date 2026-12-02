@@ -1,18 +1,23 @@
 use std::fmt;
+use std::time::Duration;
+
+use laravel::cache;
 
 use super::ApiClient;
+use crate::config::LangfuseConfig;
 use crate::error::Error;
-use crate::prompts::Prompt;
+use crate::prompts::{self, ChatMessage, Prompt};
 
 /// Langfuse's prompt management, from `langfuse.prompts()`.
 #[derive(Debug, Clone, Copy)]
 pub struct Prompts<'a> {
     api: Option<&'a ApiClient>,
+    config: &'a LangfuseConfig,
 }
 
 impl<'a> Prompts<'a> {
-    pub(crate) fn new(api: Option<&'a ApiClient>) -> Self {
-        Self { api }
+    pub(crate) fn new(api: Option<&'a ApiClient>, config: &'a LangfuseConfig) -> Self {
+        Self { api, config }
     }
 
     /// A request for the prompt `name`, including any folders, such as `support/refunds`. It
@@ -21,9 +26,12 @@ impl<'a> Prompts<'a> {
     pub fn get(&self, name: impl Into<String>) -> PromptRequest<'a> {
         PromptRequest {
             api: self.api,
+            config: self.config,
             name: name.into(),
             label: None,
             version: None,
+            cache_ttl: None,
+            fallback: None,
         }
     }
 }
@@ -33,9 +41,12 @@ impl<'a> Prompts<'a> {
 #[must_use = "a prompt request does nothing until it's fetched"]
 pub struct PromptRequest<'a> {
     api: Option<&'a ApiClient>,
+    config: &'a LangfuseConfig,
     name: String,
     label: Option<String>,
     version: Option<u32>,
+    cache_ttl: Option<Duration>,
+    fallback: Option<Prompt>,
 }
 
 impl PromptRequest<'_> {
@@ -51,34 +62,88 @@ impl PromptRequest<'_> {
         self
     }
 
-    /// Fetch the prompt from Langfuse.
+    /// How long the fetched prompt is served from the cache before it's refreshed, instead of
+    /// `LANGFUSE_PROMPT_CACHE_TTL`. A zero TTL skips the cache: the prompt is always fetched and
+    /// never cached.
+    pub fn cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = Some(ttl);
+        self
+    }
+
+    /// A text prompt to use when the prompt can't be fetched, which is never cached and reports
+    /// [`is_fallback`](Prompt::is_fallback).
+    pub fn fallback(mut self, template: impl Into<String>) -> Self {
+        self.fallback = Some(Prompt::text_fallback(self.name.clone(), template.into()));
+        self
+    }
+
+    /// A chat prompt to use when the prompt can't be fetched, which is never cached and reports
+    /// [`is_fallback`](Prompt::is_fallback).
+    pub fn fallback_chat(mut self, messages: impl IntoIterator<Item = ChatMessage>) -> Self {
+        self.fallback = Some(Prompt::chat_fallback(self.name.clone(), messages.into_iter().collect()));
+        self
+    }
+
+    /// Fetch the prompt from the cache, or from Langfuse when it isn't cached. Once its
+    /// `LANGFUSE_PROMPT_CACHE_TTL` has passed, the cached prompt is still returned while it's
+    /// refreshed in the background, for up to `LANGFUSE_PROMPT_CACHE_GRACE` more.
+    ///
+    /// When it can't be fetched for any reason, the request's [`fallback`](Self::fallback) is
+    /// returned instead, as the official SDKs do.
     ///
     /// # Errors
     ///
-    /// [`Error::PromptNotFound`] when Langfuse has no such prompt version, [`Error::ApiDisabled`]
-    /// without both keys, and [`Error::Api`] when Langfuse can't be reached or fails, after up to
-    /// 3 attempts within `LANGFUSE_TIMEOUT`.
+    /// Without a fallback: [`Error::PromptNotFound`] when Langfuse has no such prompt version,
+    /// [`Error::ApiDisabled`] without both keys, [`Error::Api`] when Langfuse can't be reached or
+    /// fails, after up to 3 attempts within `LANGFUSE_TIMEOUT`, and [`Error::Cache`] when the
+    /// cache store fails.
     pub async fn fetch(self) -> Result<Prompt, Error> {
+        match (self.fetch_version().await, self.fallback) {
+            (Err(error), Some(fallback)) => {
+                tracing::warn!(
+                    target: "langfuse",
+                    "using the fallback for the prompt `{}` because it couldn't be fetched: {error}",
+                    self.name,
+                );
+                Ok(fallback)
+            }
+            (result, _) => result,
+        }
+    }
+
+    async fn fetch_version(&self) -> Result<Prompt, Error> {
         let api = self.api.ok_or(Error::ApiDisabled)?;
         let selection = self.selection();
-        let request = api
-            .get("/api/public/v2/prompts/{name}")
-            .url_parameters([("name", self.name.as_str())]);
-        let request = match &selection {
-            PromptSelection::Label(label) => request.query([("label", label)]),
-            PromptSelection::Version(version) => request.query([("version", version)]),
-        };
-
-        match request.await {
-            Ok(response) => Ok(response.json()?),
-            Err(error) if error.response().is_some_and(|response| response.status() == 404) => {
-                Err(Error::PromptNotFound {
-                    name: self.name,
-                    selection,
-                })
-            }
-            Err(error) => Err(error.into()),
+        let ttl = self.cache_ttl.unwrap_or(self.config.prompt_cache_ttl);
+        if ttl.is_zero() {
+            return fetch_from_langfuse(api, &self.name, selection).await;
         }
+
+        let cache = cache::store(&self.config.prompt_cache_store).map_err(Error::Cache)?;
+        let key = prompts::cache::key(
+            &cache,
+            self.config.base_url(),
+            self.config.public_key.as_deref().unwrap_or_default(),
+            &self.name,
+            &selection,
+        )
+        .await
+        .map_err(Error::Cache)?;
+        let (api, name) = (api.clone(), self.name.clone());
+
+        cache
+            .flexible(
+                &key,
+                ttl,
+                ttl.saturating_add(self.config.prompt_cache_grace),
+                move || async move {
+                    fetch_from_langfuse(&api, &name, selection)
+                        .await
+                        .map_err(laravel::Error::from)
+                },
+            )
+            .await
+            .map_err(|error| error.downcast_ref::<Error>().cloned().unwrap_or(Error::Cache(error)))
     }
 
     fn selection(&self) -> PromptSelection {
@@ -87,6 +152,25 @@ impl PromptRequest<'_> {
             (None, Some(label)) => PromptSelection::Label(label.clone()),
             (None, None) => PromptSelection::Label("production".to_owned()),
         }
+    }
+}
+
+async fn fetch_from_langfuse(api: &ApiClient, name: &str, selection: PromptSelection) -> Result<Prompt, Error> {
+    let request = api
+        .get("/api/public/v2/prompts/{name}")
+        .url_parameters([("name", name)]);
+    let request = match &selection {
+        PromptSelection::Label(label) => request.query([("label", label)]),
+        PromptSelection::Version(version) => request.query([("version", version)]),
+    };
+
+    match request.await {
+        Ok(response) => Ok(response.json()?),
+        Err(error) if error.response().is_some_and(|response| response.status() == 404) => Err(Error::PromptNotFound {
+            name: name.to_owned(),
+            selection,
+        }),
+        Err(error) => Err(error.into()),
     }
 }
 

@@ -11,7 +11,7 @@ const ATTEMPTS: u32 = 3;
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Requests to the Langfuse API, authenticated with the project's keys.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ApiClient {
     http: Client,
     base_url: String,

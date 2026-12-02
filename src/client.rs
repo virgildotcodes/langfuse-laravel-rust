@@ -192,7 +192,7 @@ impl Langfuse {
     /// `langfuse.prompts().get("support").label("staging").fetch().await?`. It works while
     /// tracing is disabled, as long as both keys are set.
     pub fn prompts(&self) -> Prompts<'_> {
-        Prompts::new(self.api.as_ref())
+        Prompts::new(self.api.as_ref(), &self.config)
     }
 
     /// Sends every finished observation and queued score now and reports what happened to the

@@ -1,9 +1,9 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 /// A version of a prompt from Langfuse's prompt management, fetched with
 /// `langfuse.prompts().get("support").fetch().await?`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Prompt {
     /// A prompt whose template is one piece of text.
@@ -18,7 +18,7 @@ impl Prompt {
         &self.details().name
     }
 
-    /// The prompt's version number.
+    /// The prompt's version number, which is 0 for a [fallback](Self::is_fallback).
     pub fn version(&self) -> u32 {
         self.details().version
     }
@@ -38,6 +38,26 @@ impl Prompt {
         &self.details().config
     }
 
+    /// Whether this is the request's fallback, used because the prompt couldn't be fetched. A
+    /// fallback has no version in Langfuse, no labels and no tags.
+    pub fn is_fallback(&self) -> bool {
+        self.details().is_fallback
+    }
+
+    pub(crate) fn text_fallback(name: String, template: String) -> Self {
+        Self::Text(TextPrompt {
+            details: Details::fallback(name),
+            template,
+        })
+    }
+
+    pub(crate) fn chat_fallback(name: String, messages: Vec<ChatMessage>) -> Self {
+        Self::Chat(ChatPrompt {
+            details: Details::fallback(name),
+            entries: messages.into_iter().map(ChatEntry::Message).collect(),
+        })
+    }
+
     fn details(&self) -> &Details {
         match self {
             Self::Text(prompt) => &prompt.details,
@@ -46,7 +66,7 @@ impl Prompt {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Details {
     pub(crate) name: String,
     version: u32,
@@ -55,10 +75,25 @@ pub(crate) struct Details {
     tags: Vec<String>,
     #[serde(default)]
     config: Value,
+    #[serde(skip)]
+    is_fallback: bool,
+}
+
+impl Details {
+    fn fallback(name: String) -> Self {
+        Self {
+            name,
+            version: 0,
+            labels: Vec::new(),
+            tags: Vec::new(),
+            config: Value::Null,
+            is_fallback: true,
+        }
+    }
 }
 
 /// A text prompt's template, filled in with [`compile`](Self::compile).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextPrompt {
     #[serde(flatten)]
     details: Details,
@@ -75,11 +110,11 @@ impl TextPrompt {
 
 /// A chat prompt's messages, filled in with [`compile`](Self::compile) or
 /// [`compile_with_placeholders`](Self::compile_with_placeholders).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatPrompt {
     #[serde(flatten)]
     pub(crate) details: Details,
-    #[serde(rename = "prompt", deserialize_with = "chat_entries")]
+    #[serde(rename = "prompt", serialize_with = "raw_entries", deserialize_with = "chat_entries")]
     pub(crate) entries: Vec<ChatEntry>,
 }
 
@@ -116,12 +151,34 @@ impl ChatMessage {
 
 /// An entry as Langfuse sends it: a placeholder has the type `placeholder` and a name, and a
 /// message has a role and content.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct RawEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
     r#type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
+}
+
+/// The chat entries as Langfuse sends them, so a cached prompt reads back the same.
+fn raw_entries<S: Serializer>(entries: &[ChatEntry], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(entries.iter().map(|entry| match entry {
+        ChatEntry::Message(message) => RawEntry {
+            r#type: None,
+            name: None,
+            role: Some(message.role.clone()),
+            content: Some(message.content.clone()),
+        },
+        ChatEntry::Placeholder { name } => RawEntry {
+            r#type: Some("placeholder".to_owned()),
+            name: Some(name.clone()),
+            role: None,
+            content: None,
+        },
+    }))
 }
 
 /// The chat entries Langfuse sent, skipping any that are neither a message nor a placeholder, as
