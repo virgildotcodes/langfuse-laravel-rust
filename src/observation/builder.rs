@@ -1,13 +1,15 @@
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
 use serde::Serialize;
 use serde_json::Value;
 
+use super::handle::ObservationHandle;
 use super::kind::{Generation, Kind};
 use super::scope::Scope;
-use super::state::{Model, Observation, payload};
+use super::state::{Ending, Model, Observation, payload};
 use crate::client::Langfuse;
 
 /// An observation about to start, created with `langfuse.span(name)` or another observation type.
@@ -44,19 +46,50 @@ impl<'a, T> ObservationBuilder<'a, T> {
 
     /// Runs `work` inside the observation, which ends when `work` returns. Observations started
     /// while `work` runs, including in tasks spawned with [`Langfuse::carry`], nest under this one.
-    /// The result is returned unchanged; recording it never fails the work.
+    ///
+    /// An error marks the observation with level `ERROR` and the error as its status message. If
+    /// the returned future is dropped before `work` finishes, such as by a timeout, the observation
+    /// ends with level `WARNING` and the status message `cancelled`. The result is returned
+    /// unchanged; recording it never fails the work.
     pub async fn run<R, E: Display>(self, work: impl AsyncFnOnce(&Observation<T>) -> Result<R, E>) -> Result<R, E> {
-        let observation = Observation::start(
+        let observation = self.open(Scope::current(), "cancelled");
+        let result = observation.scope().enter(work(&observation)).await;
+        observation.end(match &result {
+            Ok(_) => Ending::Finished,
+            Err(error) => Ending::Failed(error.to_string()),
+        });
+        result
+    }
+
+    /// Runs `work`, which can't fail, inside the observation, like [`run`](Self::run).
+    pub async fn run_infallible<R>(self, work: impl AsyncFnOnce(&Observation<T>) -> R) -> R {
+        let Ok(output) = self
+            .run(async move |observation| Ok::<_, Infallible>(work(observation).await))
+            .await;
+        output
+    }
+
+    /// Starts the observation without tying it to a future, for integrations that learn about
+    /// work through callbacks or events. It ends when [`ObservationHandle::end`] is called; a
+    /// handle dropped without ending ends with level `WARNING` and the status message
+    /// `dropped without end`.
+    ///
+    /// Observations started elsewhere don't nest under a handle; start them with
+    /// [`ObservationHandle::child`].
+    pub fn start(self) -> ObservationHandle<T> {
+        ObservationHandle::new(self.open(Scope::current(), "dropped without end"))
+    }
+
+    pub(super) fn open(self, parent: Option<Scope>, abandoned: &'static str) -> Observation<T> {
+        Observation::start(
             self.langfuse.ingestion(),
-            Scope::current(),
+            parent,
             self.kind,
             self.name,
             self.input,
             self.model,
-        );
-        let result = observation.scope().enter(work(&observation)).await;
-        observation.end();
-        result
+            abandoned,
+        )
     }
 }
 

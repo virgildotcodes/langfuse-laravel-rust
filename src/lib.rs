@@ -11,5 +11,5 @@ pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
 pub use error::Error;
 pub use ingestion::FlushReport;
-pub use observation::{Generation, Kind, Observation, ObservationBuilder};
+pub use observation::{Generation, Kind, Observation, ObservationBuilder, ObservationHandle};
 pub use provider::LangfuseServiceProvider;

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use laravel::time::Timestamp;
-use opentelemetry::trace::{SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState};
+use opentelemetry::trace::{SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceState};
 use opentelemetry::{InstrumentationScope, KeyValue};
 use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator, SpanData, SpanEvents, SpanLinks};
 use serde::Serialize;
@@ -20,8 +20,12 @@ use crate::ingestion::Ingestion;
 /// `T` is [`Generation`] for generations and embeddings, which can also record model details.
 #[derive(Debug)]
 pub struct Observation<T = ()> {
-    state: Mutex<State>,
+    scope: Scope,
+    /// `None` once the observation has ended.
+    state: Mutex<Option<State>>,
     ingestion: Option<Arc<Ingestion>>,
+    /// The status message it ends with as a warning when dropped while still open.
+    abandoned: &'static str,
     marker: PhantomData<T>,
 }
 
@@ -29,13 +33,41 @@ pub struct Observation<T = ()> {
 struct State {
     kind: Kind,
     name: Cow<'static, str>,
-    trace_id: TraceId,
-    span_id: SpanId,
+    scope: Scope,
     parent: Option<SpanId>,
     start_time: SystemTime,
     input: Option<Value>,
     output: Option<Value>,
     model: Model,
+}
+
+/// How an observation ended.
+#[derive(Debug)]
+pub(crate) enum Ending {
+    /// Its work finished.
+    Finished,
+    /// Its work failed with this error.
+    Failed(String),
+    /// It was dropped before its work finished, for this reason.
+    Abandoned(&'static str),
+}
+
+impl Ending {
+    /// The `langfuse.observation.level` and `.status_message` attributes and the OTel status.
+    fn attributes_and_status(self) -> (Vec<KeyValue>, Status) {
+        let marked = |level: &'static str, message: String| {
+            vec![
+                KeyValue::new("langfuse.observation.level", level),
+                KeyValue::new("langfuse.observation.status_message", message),
+            ]
+        };
+
+        match self {
+            Self::Finished => (Vec::new(), Status::Unset),
+            Self::Failed(message) => (marked("ERROR", message.clone()), Status::error(message)),
+            Self::Abandoned(message) => (marked("WARNING", message.into()), Status::Unset),
+        }
+    }
 }
 
 /// What a generation or embedding records about the model it calls.
@@ -82,7 +114,8 @@ impl Model {
 
 impl<T> Observation<T> {
     /// Starts an observation under `parent`, or in a new trace, with the ids it's exported under.
-    /// Without `ingestion` nothing it records is exported.
+    /// Without `ingestion` nothing it records is exported. Dropped while open, it ends as a warning
+    /// with the status message `abandoned`.
     pub(crate) fn start(
         ingestion: Option<Arc<Ingestion>>,
         parent: Option<Scope>,
@@ -90,10 +123,15 @@ impl<T> Observation<T> {
         name: Cow<'static, str>,
         input: Option<Value>,
         model: Model,
+        abandoned: &'static str,
     ) -> Self {
+        let state = State::new(parent, kind, name, input, model);
+
         Self {
-            state: Mutex::new(State::new(parent, kind, name, input, model)),
+            scope: state.scope,
+            state: Mutex::new(Some(state)),
             ingestion,
+            abandoned,
             marker: PhantomData,
         }
     }
@@ -101,7 +139,7 @@ impl<T> Observation<T> {
     /// Records what the observed work produced, replacing any earlier output.
     pub fn output(&self, output: impl Serialize) {
         if let Some(output) = payload(output) {
-            self.state().output = Some(output);
+            self.update(|state| state.output = Some(output));
         }
     }
 
@@ -114,23 +152,34 @@ impl<T> Observation<T> {
 
     /// The scope observations started inside this one nest under.
     pub(crate) fn scope(&self) -> Scope {
-        let state = self.state();
-        Scope {
-            trace_id: state.trace_id,
-            span_id: state.span_id,
+        self.scope
+    }
+
+    /// Ends the observation now and exports it, unless it has already ended.
+    pub(crate) fn end(&self, ending: Ending) {
+        let Some(state) = self.state().take() else {
+            return;
+        };
+        if let Some(ingestion) = &self.ingestion {
+            ingestion.export(state.into_span(SystemTime::now(), ending));
         }
     }
 
-    /// Ends the observation now and exports it.
-    pub(crate) fn end(self) {
-        let state = self.state.into_inner().unwrap_or_else(PoisonError::into_inner);
-        if let Some(ingestion) = self.ingestion {
-            ingestion.export(state.into_span(SystemTime::now()));
+    /// Changes the open observation; once it has ended, changes are ignored.
+    fn update(&self, change: impl FnOnce(&mut State)) {
+        if let Some(state) = self.state().as_mut() {
+            change(state);
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    fn state(&self) -> MutexGuard<'_, Option<State>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<T> Drop for Observation<T> {
+    fn drop(&mut self) {
+        self.end(Ending::Abandoned(self.abandoned));
     }
 }
 
@@ -141,8 +190,10 @@ impl State {
         Self {
             kind,
             name,
-            trace_id: parent.map_or_else(|| ids.new_trace_id(), |parent| parent.trace_id),
-            span_id: ids.new_span_id(),
+            scope: Scope {
+                trace_id: parent.map_or_else(|| ids.new_trace_id(), |parent| parent.trace_id),
+                span_id: ids.new_span_id(),
+            },
             parent: parent.map(|parent| parent.span_id),
             start_time: SystemTime::now(),
             input,
@@ -151,8 +202,8 @@ impl State {
         }
     }
 
-    /// The span Langfuse receives for the observation, ended at `end_time`.
-    fn into_span(self, end_time: SystemTime) -> SpanData {
+    /// The span Langfuse receives for the observation, ended at `end_time` as `ending` says.
+    fn into_span(self, end_time: SystemTime, ending: Ending) -> SpanData {
         let mut attributes = vec![KeyValue::new("langfuse.observation.type", self.kind.as_str())];
         if let Some(input) = self.input {
             attributes.push(KeyValue::new("langfuse.observation.input", input.to_string()));
@@ -161,11 +212,13 @@ impl State {
             attributes.push(KeyValue::new("langfuse.observation.output", output.to_string()));
         }
         attributes.extend(self.model.attributes());
+        let (ending, status) = ending.attributes_and_status();
+        attributes.extend(ending);
 
         SpanData {
             span_context: SpanContext::new(
-                self.trace_id,
-                self.span_id,
+                self.scope.trace_id,
+                self.scope.span_id,
                 TraceFlags::SAMPLED,
                 false,
                 TraceState::default(),
@@ -180,7 +233,7 @@ impl State {
             dropped_attributes_count: 0,
             events: SpanEvents::default(),
             links: SpanLinks::default(),
-            status: Status::Unset,
+            status,
             instrumentation_scope: InstrumentationScope::builder("langfuse-sdk")
                 .with_version(env!("CARGO_PKG_VERSION"))
                 .build(),
@@ -192,19 +245,20 @@ impl State {
 pub(crate) fn event(ingestion: &Ingestion, parent: Option<Scope>, name: Cow<'static, str>, input: impl Serialize) {
     let event = State::new(parent, Kind::Event, name, payload(input), Model::default());
     let time = event.start_time;
-    ingestion.export(event.into_span(time));
+    ingestion.export(event.into_span(time, Ending::Finished));
 }
 
 impl Observation<Generation> {
     /// Records the model that answered, replacing the one the generation started with.
     pub fn model(&self, name: impl Into<String>) {
-        self.state().model.name = Some(name.into());
+        let name = name.into();
+        self.update(|state| state.model.name = Some(name));
     }
 
     /// Records the parameters the model was called with, such as `json!({"temperature": 0.2})`.
     /// They must serialize to a JSON object.
     pub fn model_parameters(&self, parameters: impl Serialize) {
-        self.state().model.set_parameters(parameters);
+        self.update(|state| state.model.set_parameters(parameters));
     }
 
     /// Records the units the call used under Langfuse's usage keys, such as
@@ -212,18 +266,20 @@ impl Observation<Generation> {
     /// so pass non-overlapping buckets (`input` excluding `input_cached_tokens`) as Langfuse's
     /// pricing expects.
     pub fn usage<K: Into<String>>(&self, usage: impl IntoIterator<Item = (K, u64)>) {
-        self.state().model.usage = Some(usage.into_iter().map(|(key, units)| (key.into(), units)).collect());
+        let usage = usage.into_iter().map(|(key, units)| (key.into(), units)).collect();
+        self.update(|state| state.model.usage = Some(usage));
     }
 
     /// Records what the call cost, in USD, per usage key, replacing any earlier cost. Without it
     /// Langfuse infers the cost from the model and usage.
     pub fn cost<K: Into<String>>(&self, cost: impl IntoIterator<Item = (K, f64)>) {
-        self.state().model.cost = Some(cost.into_iter().map(|(key, amount)| (key.into(), amount)).collect());
+        let cost = cost.into_iter().map(|(key, amount)| (key.into(), amount)).collect();
+        self.update(|state| state.model.cost = Some(cost));
     }
 
     /// Records when the model started returning its answer, such as the first streamed chunk.
     pub fn completion_start_time(&self, time: SystemTime) {
-        self.state().model.completion_start_time = Some(time);
+        self.update(|state| state.model.completion_start_time = Some(time));
     }
 }
 
