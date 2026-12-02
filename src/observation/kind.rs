@@ -1,3 +1,8 @@
+/// Marks the observations that call a model, generations and embeddings, which also record the
+/// model, its parameters, usage, cost and when the completion started.
+#[derive(Debug)]
+pub enum Generation {}
+
 /// The Langfuse observation types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {

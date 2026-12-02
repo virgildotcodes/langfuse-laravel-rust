@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::config::LangfuseConfig;
 use crate::ingestion::{FlushReport, Ingestion};
-use crate::observation::{Kind, Observation, ObservationBuilder};
+use crate::observation::{Generation, Kind, Observation, ObservationBuilder};
 
 /// The Langfuse service, resolved from the container with `Inject<Langfuse>`.
 #[derive(Debug)]
@@ -48,6 +48,18 @@ impl Langfuse {
         ObservationBuilder::new(self, Kind::Span, name.into())
     }
 
+    /// An observation of a call to a language model, which also records the model, its usage and
+    /// cost: `langfuse.generation("answer").model("gpt-4o").run(async |generation| ..)`.
+    pub fn generation(&self, name: impl Into<Cow<'static, str>>) -> ObservationBuilder<'_, Generation> {
+        ObservationBuilder::new(self, Kind::Generation, name.into())
+    }
+
+    /// An observation of a call to an embedding model, which records the same model details as a
+    /// generation.
+    pub fn embedding(&self, name: impl Into<Cow<'static, str>>) -> ObservationBuilder<'_, Generation> {
+        ObservationBuilder::new(self, Kind::Embedding, name.into())
+    }
+
     /// Exports every finished observation now and reports what happened to the observations
     /// exported since the last report.
     pub async fn flush(&self) -> FlushReport {
@@ -61,7 +73,7 @@ impl Langfuse {
     }
 
     /// Ends `observation` and exports it when tracing is enabled.
-    pub(crate) fn finish(&self, observation: Observation) {
+    pub(crate) fn finish<T>(&self, observation: Observation<T>) {
         if self.is_tracing_enabled() {
             self.ingestion().export(observation.end());
         }

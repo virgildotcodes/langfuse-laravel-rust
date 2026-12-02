@@ -3,5 +3,5 @@ mod kind;
 mod state;
 
 pub use builder::ObservationBuilder;
-pub use kind::Kind;
+pub use kind::{Generation, Kind};
 pub use state::Observation;
