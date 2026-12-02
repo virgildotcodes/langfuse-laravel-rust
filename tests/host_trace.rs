@@ -311,3 +311,32 @@ async fn host_spans_are_never_exported_to_langfuse() {
     exported.sort_unstable();
     assert_eq!(exported, ["answer", "support agent"]);
 }
+
+#[laravel::test]
+async fn carriers_carry_the_trace_defaults() {
+    let host = Host::start();
+    let stub = Stub::start();
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    let carrier = host
+        .in_request(
+            langfuse
+                .agent("support agent")
+                .run_infallible(async |_| langfuse.carrier()),
+        )
+        .await
+        .expect("a carrier inside an observation");
+    langfuse
+        .span("queued work")
+        .continue_from(&carrier)
+        .run_infallible(async |_| ())
+        .await;
+    langfuse.flush().await;
+
+    let spans = exported_spans(&stub);
+    assert_eq!(
+        string_attribute(&named(&spans, "queued work").attributes, "langfuse.trace.name"),
+        Some("support agent")
+    );
+}

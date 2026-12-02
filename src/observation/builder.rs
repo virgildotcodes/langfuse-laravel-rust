@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::attributes::TraceAttributes;
 use super::handle::ObservationHandle;
 use super::kind::{Generation, Kind};
-use super::scope::Scope;
+use super::scope::{Scope, TraceCarrier};
 use super::state::{Details, Ending, Observation, payload};
 use crate::client::Langfuse;
 
@@ -20,6 +20,8 @@ use crate::client::Langfuse;
 pub struct ObservationBuilder<'a, T = ()> {
     langfuse: &'a Langfuse,
     details: Details,
+    /// The scope it starts in instead of the current task's.
+    parent: Option<Scope>,
     marker: PhantomData<T>,
 }
 
@@ -28,6 +30,7 @@ impl<'a, T> ObservationBuilder<'a, T> {
         Self {
             langfuse,
             details: langfuse.details(kind, name),
+            parent: None,
             marker: PhantomData,
         }
     }
@@ -62,6 +65,18 @@ impl<'a, T> ObservationBuilder<'a, T> {
         self
     }
 
+    /// Starts the observation as a child of the observation `carrier` was captured in with
+    /// [`Langfuse::carrier`], such as in the queued job it was passed to:
+    /// `langfuse.agent("summarize").continue_from(self.carrier.as_ref())`. It joins that trace,
+    /// follows its sampling decision and carries the trace attributes propagated there, whatever
+    /// observation or host span the current task runs inside. Without a carrier it starts as usual.
+    pub fn continue_from<'c>(self, carrier: impl Into<Option<&'c TraceCarrier>>) -> Self {
+        match carrier.into().and_then(TraceCarrier::scope) {
+            Some(parent) => self.under(parent),
+            None => self,
+        }
+    }
+
     /// Runs `work` inside the observation, which ends when `work` returns. Observations started
     /// while `work` runs, including in tasks spawned with [`Langfuse::carry`], nest under this one.
     ///
@@ -70,7 +85,7 @@ impl<'a, T> ObservationBuilder<'a, T> {
     /// ends with level `WARNING` and the status message `cancelled`. The result is returned
     /// unchanged; recording it never fails the work.
     pub async fn run<R, E: Display>(self, work: impl AsyncFnOnce(&Observation<T>) -> Result<R, E>) -> Result<R, E> {
-        let observation = self.open(Scope::current(), "cancelled");
+        let observation = self.open("cancelled");
         let result = observation.scope().enter(work(&observation)).await;
         observation.end(match &result {
             Ok(_) => Ending::Finished,
@@ -95,11 +110,18 @@ impl<'a, T> ObservationBuilder<'a, T> {
     /// Observations started elsewhere don't nest under a handle; start them with
     /// [`ObservationHandle::child`].
     pub fn start(self) -> ObservationHandle<T> {
-        ObservationHandle::new(self.open(Scope::current(), "dropped without end"))
+        ObservationHandle::new(self.open("dropped without end"))
     }
 
-    pub(super) fn open(self, parent: Scope, abandoned: &'static str) -> Observation<T> {
+    /// This observation, started in `parent`'s scope rather than the current task's.
+    pub(super) fn under(mut self, parent: Scope) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    fn open(self, abandoned: &'static str) -> Observation<T> {
         let langfuse = self.langfuse;
+        let parent = self.parent.unwrap_or_else(Scope::current);
         Observation::start(|| langfuse.ingestion(), parent, self.details, abandoned)
     }
 }

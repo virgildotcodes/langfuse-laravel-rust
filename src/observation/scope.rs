@@ -2,6 +2,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceId};
+use serde::{Deserialize, Serialize};
 
 use super::attributes::TraceAttributes;
 
@@ -69,4 +70,54 @@ pub(crate) fn host_span() -> Option<SpanContext> {
     }
     let span = context.span().span_context().clone();
     span.is_valid().then_some(span)
+}
+
+/// The current observation's place in its trace, to continue the trace elsewhere, such as in a
+/// queued job, with [`ObservationBuilder::continue_from`](crate::ObservationBuilder::continue_from).
+///
+/// It holds the trace and observation ids, whether the trace is exported and the trace attributes
+/// propagated to the observation. The request-wide ones set with
+/// [`Langfuse::identify`](crate::Langfuse::identify) and its siblings travel with queued jobs by
+/// themselves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceCarrier {
+    trace_id: String,
+    parent_span_id: String,
+    sampled: bool,
+    #[serde(default)]
+    attributes: TraceAttributes,
+}
+
+impl TraceCarrier {
+    /// The carrier of the observation the current task runs inside, if any.
+    pub(crate) fn current() -> Option<Self> {
+        let scope = Scope::current();
+        let parent = scope.parent?;
+        Some(Self {
+            trace_id: parent.trace_id.to_string(),
+            parent_span_id: parent.span_id.to_string(),
+            sampled: parent.sampled,
+            attributes: Arc::unwrap_or_clone(scope.attributes),
+        })
+    }
+
+    /// The scope of the observation it was captured in, or `None`, with a warning, when its ids
+    /// aren't valid, so a corrupted carrier never fails the work it's passed to.
+    pub(crate) fn scope(&self) -> Option<Scope> {
+        let trace_id = TraceId::from_hex(&self.trace_id).unwrap_or(TraceId::INVALID);
+        let span_id = SpanId::from_hex(&self.parent_span_id).unwrap_or(SpanId::INVALID);
+        if trace_id == TraceId::INVALID || span_id == SpanId::INVALID {
+            tracing::warn!(target: "langfuse", "a trace carrier has invalid ids, so it's ignored");
+            return None;
+        }
+
+        Some(Scope {
+            parent: Some(Parent {
+                trace_id,
+                span_id,
+                sampled: self.sampled,
+            }),
+            attributes: Arc::new(self.attributes.clone()),
+        })
+    }
 }

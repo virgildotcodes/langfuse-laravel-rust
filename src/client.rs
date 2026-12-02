@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::config::{LangfuseConfig, TraceLink};
 use crate::ingestion::{FlushReport, Ingestion};
 use crate::mask::Mask;
-use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Scope, TraceAttributes};
+use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Scope, TraceAttributes, TraceCarrier};
 use crate::score::Score;
 
 /// The Langfuse service, resolved from the container with `Inject<Langfuse>`.
@@ -116,6 +116,15 @@ impl Langfuse {
     /// Observations in a spawned task that isn't carried start a new trace.
     pub fn carry<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
         observation::carry(future)
+    }
+
+    /// The current observation's place in its trace, to continue the trace in a queued job, or
+    /// `None` outside any observation. Store it in a job field and start the job's observations
+    /// with [`ObservationBuilder::continue_from`]:
+    /// `SummarizeTicket { carrier: langfuse.carrier() }.dispatch().await?`, with the field declared
+    /// as `#[serde(default)] carrier: Option<TraceCarrier>`.
+    pub fn carrier(&self) -> Option<TraceCarrier> {
+        TraceCarrier::current()
     }
 
     /// `future` with `attributes` on every observation started while it runs, including in

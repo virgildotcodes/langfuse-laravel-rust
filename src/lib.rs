@@ -13,6 +13,8 @@ pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
 pub use error::Error;
 pub use ingestion::{Delivery, FlushReport};
-pub use observation::{Generation, Kind, Observation, ObservationBuilder, ObservationHandle, TraceAttributes};
+pub use observation::{
+    Generation, Kind, Observation, ObservationBuilder, ObservationHandle, TraceAttributes, TraceCarrier,
+};
 pub use provider::LangfuseServiceProvider;
 pub use score::Score;
