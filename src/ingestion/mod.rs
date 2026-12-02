@@ -1,0 +1,76 @@
+mod exporter;
+mod report;
+mod transport;
+
+use std::sync::Arc;
+
+use opentelemetry::KeyValue;
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::resource::TelemetryResourceDetector;
+use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SpanData, SpanExporter, SpanProcessor};
+
+pub use report::FlushReport;
+
+use crate::config::LangfuseConfig;
+use exporter::LangfuseSpanExporter;
+use report::Tally;
+use transport::Transport;
+
+/// The OTel default queue size, raised when needed so a whole batch always fits.
+const QUEUE_SIZE: usize = 2048;
+
+/// The background export of finished observations, started when the first one is exported.
+#[derive(Debug)]
+pub(crate) struct Ingestion {
+    processor: BatchSpanProcessor,
+    tally: Arc<Tally>,
+}
+
+impl Ingestion {
+    pub(crate) fn start(config: &LangfuseConfig, service_name: &str) -> Self {
+        let tally = Arc::new(Tally::default());
+        let mut exporter = LangfuseSpanExporter::new(Transport::new(config), tally.clone());
+        exporter.set_resource(&resource(config, service_name));
+
+        // Every setting the thread-based processor reads is set explicitly, so the host's
+        // `OTEL_BSP_*` variables, which `default()` reads, never apply.
+        let batching = BatchConfigBuilder::default()
+            .with_max_queue_size(QUEUE_SIZE.max(config.flush_at))
+            .with_max_export_batch_size(config.flush_at)
+            .with_scheduled_delay(config.flush_interval)
+            .build();
+
+        Self {
+            processor: BatchSpanProcessor::new(exporter, batching),
+            tally,
+        }
+    }
+
+    pub(crate) fn export(&self, span: SpanData) {
+        self.processor.on_end(span);
+    }
+
+    /// Exports every queued observation, waiting for the export to finish.
+    pub(crate) fn flush(&self) -> FlushReport {
+        if let Err(error) = self.processor.force_flush() {
+            tracing::warn!(target: "langfuse", "pending observations couldn't be flushed: {error}");
+        }
+        self.tally.take()
+    }
+}
+
+/// The resource every export describes itself with, built only from the Langfuse settings so the
+/// host's `OTEL_RESOURCE_ATTRIBUTES` never leak into Langfuse.
+fn resource(config: &LangfuseConfig, service_name: &str) -> Resource {
+    let release = config
+        .release
+        .clone()
+        .map(|release| KeyValue::new("langfuse.release", release));
+
+    Resource::builder_empty()
+        .with_service_name(service_name.to_owned())
+        .with_detector(Box::new(TelemetryResourceDetector))
+        .with_attribute(KeyValue::new("langfuse.environment", config.environment.clone()))
+        .with_attributes(release)
+        .build()
+}

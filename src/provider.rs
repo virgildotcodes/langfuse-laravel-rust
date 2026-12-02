@@ -18,7 +18,13 @@ impl ServiceProvider for LangfuseServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
-        app.singleton(async |app| Ok(Langfuse::new(app.config().section::<LangfuseConfig>().clone())));
+        app.singleton(async |app| {
+            let config = app.config();
+            Ok(Langfuse::new(
+                config.section::<LangfuseConfig>().clone(),
+                config.app.name.clone(),
+            ))
+        });
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

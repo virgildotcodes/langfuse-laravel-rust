@@ -1,43 +1,9 @@
-use langfuse::{Langfuse, LangfuseConfig, LangfuseServiceProvider};
+mod support;
+
+use langfuse::{Langfuse, LangfuseConfig};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
-
-const LANGFUSE_VARIABLES: [&str; 16] = [
-    "LANGFUSE_PUBLIC_KEY",
-    "LANGFUSE_SECRET_KEY",
-    "LANGFUSE_BASE_URL",
-    "LANGFUSE_HOST",
-    "LANGFUSE_TRACING_ENABLED",
-    "LANGFUSE_TRACING_ENVIRONMENT",
-    "LANGFUSE_RELEASE",
-    "LANGFUSE_SAMPLE_RATE",
-    "LANGFUSE_TRACE_LINK",
-    "LANGFUSE_FLUSH_AT",
-    "LANGFUSE_FLUSH_INTERVAL",
-    "LANGFUSE_TIMEOUT",
-    "LANGFUSE_OTEL_COMPRESSION",
-    "LANGFUSE_PROMPT_CACHE_STORE",
-    "LANGFUSE_PROMPT_CACHE_TTL",
-    "LANGFUSE_PROMPT_CACHE_GRACE",
-];
-
-/// A test application whose Langfuse settings come only from the test, never the developer's
-/// environment.
-fn configure() -> ApplicationBuilder {
-    Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_envs(LANGFUSE_VARIABLES.map(|name| (name, "")))
-        .with_providers(|providers| {
-            providers.add(LangfuseServiceProvider::default());
-        })
-}
-
-fn with_keys() -> ApplicationBuilder {
-    configure().with_envs([
-        ("LANGFUSE_PUBLIC_KEY", "pk-lf-test"),
-        ("LANGFUSE_SECRET_KEY", "sk-lf-test"),
-    ])
-}
+use support::{configure, with_keys};
 
 async fn resolve_langfuse(builder: ApplicationBuilder) -> Inject<Langfuse> {
     builder.create().resolve::<Langfuse>().await

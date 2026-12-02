@@ -120,6 +120,11 @@ impl LangfuseConfig {
         self.public_key.is_some() && self.secret_key.is_some()
     }
 
+    /// The Langfuse server, without a trailing slash.
+    pub(crate) fn base_url(&self) -> &str {
+        self.base_url.trim_end_matches('/')
+    }
+
     /// Every setting that can't work, described for a startup error.
     pub(crate) fn problems(&self, cache: &Cache) -> Vec<String> {
         let mut problems = Vec::new();

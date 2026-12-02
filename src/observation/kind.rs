@@ -1,0 +1,32 @@
+/// The Langfuse observation types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Span,
+    Generation,
+    Event,
+    Embedding,
+    Agent,
+    Tool,
+    Chain,
+    Retriever,
+    Guardrail,
+    Evaluator,
+}
+
+impl Kind {
+    /// The value of the `langfuse.observation.type` attribute.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Span => "span",
+            Self::Generation => "generation",
+            Self::Event => "event",
+            Self::Embedding => "embedding",
+            Self::Agent => "agent",
+            Self::Tool => "tool",
+            Self::Chain => "chain",
+            Self::Retriever => "retriever",
+            Self::Guardrail => "guardrail",
+            Self::Evaluator => "evaluator",
+        }
+    }
+}

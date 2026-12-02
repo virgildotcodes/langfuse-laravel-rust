@@ -3,9 +3,13 @@
 mod client;
 mod config;
 mod error;
+mod ingestion;
+mod observation;
 mod provider;
 
 pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
 pub use error::Error;
+pub use ingestion::FlushReport;
+pub use observation::{Kind, Observation, ObservationBuilder};
 pub use provider::LangfuseServiceProvider;
