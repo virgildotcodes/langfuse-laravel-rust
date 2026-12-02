@@ -3,9 +3,11 @@ mod report;
 mod transport;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkError;
 use opentelemetry_sdk::resource::TelemetryResourceDetector;
 use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SpanData, SpanExporter, SpanProcessor};
 
@@ -24,12 +26,13 @@ const QUEUE_SIZE: usize = 2048;
 pub(crate) struct Ingestion {
     processor: BatchSpanProcessor,
     tally: Arc<Tally>,
+    timeout: Duration,
 }
 
 impl Ingestion {
     pub(crate) fn start(config: &LangfuseConfig, service_name: &str) -> Self {
         let tally = Arc::new(Tally::default());
-        let mut exporter = LangfuseSpanExporter::new(Transport::new(config), tally.clone());
+        let mut exporter = LangfuseSpanExporter::new(Transport::new(config), config.timeout, tally.clone());
         exporter.set_resource(&resource(config, service_name));
 
         // Every setting the thread-based processor reads is set explicitly, so the host's
@@ -43,6 +46,7 @@ impl Ingestion {
         Self {
             processor: BatchSpanProcessor::new(exporter, batching),
             tally,
+            timeout: config.timeout,
         }
     }
 
@@ -52,8 +56,17 @@ impl Ingestion {
 
     /// Exports every queued observation, waiting for the export to finish.
     pub(crate) fn flush(&self) -> FlushReport {
-        if let Err(error) = self.processor.force_flush() {
-            tracing::warn!(target: "langfuse", "pending observations couldn't be flushed: {error}");
+        // The processor gives up waiting after a fixed 5 s, while an export may retry for up to
+        // the timeout. Asking again queues another flush behind the slow one, so its answer means
+        // the first has finished.
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match self.processor.force_flush() {
+                Err(OTelSdkError::Timeout(_)) if Instant::now() < deadline => continue,
+                Err(error) => tracing::warn!(target: "langfuse", "pending observations couldn't be flushed: {error}"),
+                Ok(()) => {}
+            }
+            break;
         }
         self.tally.take()
     }

@@ -1,7 +1,10 @@
 use std::future::{self, Future};
+use std::mem;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use opentelemetry_proto::transform::common::tonic::ResourceAttributesWithSchema;
 use opentelemetry_proto::transform::trace::tonic::group_spans_by_resource_and_scope;
 use opentelemetry_sdk::Resource;
@@ -12,37 +15,57 @@ use prost::Message;
 use super::report::Tally;
 use super::transport::Transport;
 
+/// The most protobuf one export request carries, as Langfuse refuses much larger bodies. A single
+/// observation above it is still sent, alone.
+const MAX_REQUEST_BYTES: usize = 4_000_000;
+
 /// Sends batches of finished observations to Langfuse as OTLP/HTTP protobuf.
 #[derive(Debug)]
 pub(crate) struct LangfuseSpanExporter {
     transport: Transport,
+    timeout: Duration,
     resource: ResourceAttributesWithSchema,
     tally: Arc<Tally>,
 }
 
 impl LangfuseSpanExporter {
-    pub(crate) fn new(transport: Transport, tally: Arc<Tally>) -> Self {
+    pub(crate) fn new(transport: Transport, timeout: Duration, tally: Arc<Tally>) -> Self {
         Self {
             transport,
+            timeout,
             resource: ResourceAttributesWithSchema::default(),
             tally,
+        }
+    }
+
+    fn send(&self, request: Request, deadline: Instant) {
+        let observations = request.observations;
+        match self.transport.send(request.export.encode_to_vec(), deadline) {
+            Ok(accepted) => {
+                let rejected = accepted.rejected.min(observations);
+                if rejected > 0 {
+                    tracing::warn!(
+                        target: "langfuse",
+                        "Langfuse rejected {rejected} of {observations} observations: {}",
+                        accepted.reason
+                    );
+                }
+                self.tally.sent(observations - rejected);
+                self.tally.rejected(rejected);
+            }
+            Err(error) => {
+                tracing::warn!(target: "langfuse", "{observations} observations couldn't be exported to Langfuse: {error}");
+                self.tally.failed(observations);
+            }
         }
     }
 }
 
 impl SpanExporter for LangfuseSpanExporter {
     fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
-        let observations = batch.len();
-        let request = ExportTraceServiceRequest {
-            resource_spans: group_spans_by_resource_and_scope(batch, &self.resource),
-        };
-
-        match self.transport.send(request.encode_to_vec()) {
-            Ok(()) => self.tally.sent(observations),
-            Err(error) => {
-                tracing::warn!(target: "langfuse", "{observations} observations couldn't be exported to Langfuse: {error}");
-                self.tally.failed(observations);
-            }
+        let deadline = Instant::now() + self.timeout;
+        for request in requests(group_spans_by_resource_and_scope(batch, &self.resource)) {
+            self.send(request, deadline);
         }
 
         // Failures are logged and counted above; an error here would only make the processor log
@@ -53,4 +76,100 @@ impl SpanExporter for LangfuseSpanExporter {
     fn set_resource(&mut self, resource: &Resource) {
         self.resource = resource.into();
     }
+}
+
+/// One export request, with how many observations it carries and roughly how large it is.
+struct Request {
+    export: ExportTraceServiceRequest,
+    observations: usize,
+    size: usize,
+}
+
+impl Request {
+    fn new(resource: &ResourceSpans) -> Self {
+        Self {
+            export: ExportTraceServiceRequest {
+                resource_spans: vec![resource.clone()],
+            },
+            observations: 0,
+            size: resource.encoded_len(),
+        }
+    }
+
+    fn start_scope(&mut self, scope: &ScopeSpans) {
+        self.size += scope.encoded_len();
+        self.resource_spans().scope_spans.push(scope.clone());
+    }
+
+    fn push(&mut self, span: Span) {
+        self.size += encoded_size(&span);
+        self.observations += 1;
+        let scope_spans = self.resource_spans().scope_spans.last_mut();
+        scope_spans.expect("a scope is started first").spans.push(span);
+    }
+
+    fn fits(&self, span: &Span) -> bool {
+        self.size + encoded_size(span) <= MAX_REQUEST_BYTES
+    }
+
+    fn resource_spans(&mut self) -> &mut ResourceSpans {
+        self.export.resource_spans.last_mut().expect("a request has a resource")
+    }
+}
+
+/// Packs the spans, in order, into requests of at most `MAX_REQUEST_BYTES`.
+fn requests(batch: Vec<ResourceSpans>) -> Vec<Request> {
+    let mut requests = Vec::new();
+
+    for ResourceSpans {
+        resource,
+        scope_spans,
+        schema_url,
+    } in batch
+    {
+        let resource = ResourceSpans {
+            resource,
+            scope_spans: Vec::new(),
+            schema_url,
+        };
+        let mut request = Request::new(&resource);
+
+        for ScopeSpans {
+            scope,
+            spans,
+            schema_url,
+        } in scope_spans
+        {
+            let scope = ScopeSpans {
+                scope,
+                spans: Vec::new(),
+                schema_url,
+            };
+            let mut scope_started = false;
+
+            for span in spans {
+                if request.observations > 0 && !request.fits(&span) {
+                    requests.push(mem::replace(&mut request, Request::new(&resource)));
+                    scope_started = false;
+                }
+                if !scope_started {
+                    request.start_scope(&scope);
+                    scope_started = true;
+                }
+                request.push(span);
+            }
+        }
+
+        if request.observations > 0 {
+            requests.push(request);
+        }
+    }
+
+    requests
+}
+
+/// A span's size inside its request: its encoding plus the field tag and length in front of it.
+fn encoded_size(span: &Span) -> usize {
+    let length = span.encoded_len();
+    1 + prost::length_delimiter_len(length) + length
 }

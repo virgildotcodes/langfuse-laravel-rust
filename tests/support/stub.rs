@@ -14,7 +14,7 @@ use prost::Message;
 /// How long a test waits for requests to arrive before giving up.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// A server on its own thread that records every request and answers with scripted statuses,
+/// A server on its own thread that records every request and answers with scripted responses,
 /// then `200` with a `{}` body.
 pub struct Stub {
     address: SocketAddr,
@@ -25,7 +25,43 @@ pub struct Stub {
 struct State {
     requests: Mutex<Vec<Request>>,
     arrived: Condvar,
-    statuses: Mutex<VecDeque<u16>>,
+    responses: Mutex<VecDeque<Response>>,
+}
+
+/// A scripted answer to one request.
+#[derive(Clone, Debug)]
+pub struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    /// A response with `status` and a small JSON body.
+    pub fn status(status: u16) -> Self {
+        let body = if status < 300 {
+            "{}"
+        } else {
+            r#"{"message":"scripted failure"}"#
+        };
+        Self {
+            status,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: body.into(),
+        }
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Replaces the body and its content type.
+    pub fn body(mut self, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+        self.headers.retain(|(name, _)| name != "content-type");
+        self.body = body.into();
+        self.header("content-type", content_type)
+    }
 }
 
 /// A request the stub received.
@@ -35,6 +71,7 @@ pub struct Request {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub received_at: Instant,
 }
 
 impl Stub {
@@ -44,10 +81,15 @@ impl Stub {
 
     /// A stub that answers its first requests with `statuses`, in order.
     pub fn answering(statuses: impl IntoIterator<Item = u16>) -> Self {
+        Self::responding(statuses.into_iter().map(Response::status))
+    }
+
+    /// A stub that answers its first requests with `responses`, in order.
+    pub fn responding(responses: impl IntoIterator<Item = Response>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("the stub couldn't listen");
         let address = listener.local_addr().expect("the stub has no address");
         let state = Arc::new(State {
-            statuses: Mutex::new(statuses.into_iter().collect()),
+            responses: Mutex::new(responses.into_iter().collect()),
             ..State::default()
         });
 
@@ -95,17 +137,22 @@ impl State {
         self.requests.lock().unwrap().push(request);
         self.arrived.notify_all();
 
-        let status = self.statuses.lock().unwrap().pop_front().unwrap_or(200);
-        let body = if status < 300 {
-            "{}"
-        } else {
-            r#"{"message":"scripted failure"}"#
-        };
-        let response = format!(
-            "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes());
+        let response = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Response::status(200));
+        let mut head = format!("HTTP/1.1 {} Scripted\r\n", response.status);
+        for (name, value) in &response.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!(
+            "content-length: {}\r\nconnection: close\r\n\r\n",
+            response.body.len()
+        ));
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&response.body);
     }
 }
 
@@ -154,6 +201,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
                 path,
                 headers,
                 body,
+                received_at: Instant::now(),
             });
         }
     }

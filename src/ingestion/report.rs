@@ -17,6 +17,7 @@ pub struct FlushReport {
 pub(crate) struct Tally {
     sent: AtomicUsize,
     failed: AtomicUsize,
+    rejected: AtomicUsize,
 }
 
 impl Tally {
@@ -28,12 +29,16 @@ impl Tally {
         self.failed.fetch_add(observations, Ordering::Relaxed);
     }
 
+    pub(crate) fn rejected(&self, observations: usize) {
+        self.rejected.fetch_add(observations, Ordering::Relaxed);
+    }
+
     /// The counts since the last report, starting the next report from zero.
     pub(crate) fn take(&self) -> FlushReport {
         FlushReport {
             sent: self.sent.swap(0, Ordering::Relaxed),
             failed: self.failed.swap(0, Ordering::Relaxed),
-            rejected: 0,
+            rejected: self.rejected.swap(0, Ordering::Relaxed),
         }
     }
 }
