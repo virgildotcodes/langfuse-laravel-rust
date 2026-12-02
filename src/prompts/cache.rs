@@ -40,13 +40,30 @@ async fn revision(cache: &Repository, base_url: &str, public_key: &str, name: &s
         return Ok(revision);
     }
 
-    let revision = format!("{:032x}", rand::random::<u128>());
+    let revision = new_revision();
     if cache.add(&key, &revision, Duration::MAX).await? {
         return Ok(revision);
     }
 
     // Another fetch created the revision first.
     Ok(cache.get(&key).await?.unwrap_or(revision))
+}
+
+/// Replace the prompt's revision, so the versions cached under the old one are never read again,
+/// even when a refresh that started before the change stores one after it.
+pub(crate) async fn replace_revision(
+    cache: &Repository,
+    base_url: &str,
+    public_key: &str,
+    name: &str,
+) -> laravel::Result<()> {
+    cache
+        .put(&revision_key(base_url, public_key, name), new_revision(), Duration::MAX)
+        .await
+}
+
+fn new_revision() -> String {
+    format!("{:032x}", rand::random::<u128>())
 }
 
 /// The hex SHA-256 of `parts` encoded as a JSON array, so different parts can't collide.

@@ -6,7 +6,7 @@ use laravel::cache;
 use super::ApiClient;
 use crate::config::LangfuseConfig;
 use crate::error::Error;
-use crate::prompts::{self, ChatMessage, Prompt};
+use crate::prompts::{self, ChatMessage, NewPrompt, Prompt};
 
 /// Langfuse's prompt management, from `langfuse.prompts()`.
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +32,72 @@ impl<'a> Prompts<'a> {
             version: None,
             cache_ttl: None,
             fallback: None,
+        }
+    }
+
+    /// Create a new version of a prompt, or the prompt itself when it doesn't exist yet, and
+    /// return the version Langfuse created. The request is sent once, never retried, so a version
+    /// is never created twice.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ApiDisabled`] without both keys, and [`Error::Api`] when Langfuse can't be reached
+    /// or rejects the version.
+    pub async fn create(&self, prompt: NewPrompt) -> Result<Prompt, Error> {
+        let api = self.api.ok_or(Error::ApiDisabled)?;
+        let created = api.post("/api/public/v2/prompts").json(&prompt).await?.json()?;
+        self.forget_cached_versions(prompt.name()).await;
+
+        Ok(created)
+    }
+
+    /// Give `labels`, such as `production`, to the prompt `name` at `version`, moving each one
+    /// from the version that had it, and return the updated version. The request is sent once,
+    /// never retried.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ApiDisabled`] without both keys, and [`Error::Api`] when Langfuse can't be reached
+    /// or rejects the change, such as when it has no such prompt version.
+    pub async fn update_labels(
+        &self,
+        name: &str,
+        version: u32,
+        labels: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Prompt, Error> {
+        let api = self.api.ok_or(Error::ApiDisabled)?;
+        let labels: Vec<String> = labels.into_iter().map(Into::into).collect();
+        let updated = api
+            .patch("/api/public/v2/prompts/{name}/versions/{version}")
+            .url_parameters([("name", name), ("version", &version.to_string())])
+            .json(serde_json::json!({"newLabels": labels}))
+            .await?
+            .json()?;
+        self.forget_cached_versions(name).await;
+
+        Ok(updated)
+    }
+
+    /// Make every cached version of the prompt `name` unreachable, so later fetches in this
+    /// process get it from Langfuse. When the cache fails, the change still succeeded, so it's
+    /// reported rather than returned: an error would invite the caller to make the change twice.
+    async fn forget_cached_versions(&self, name: &str) {
+        let replaced = async {
+            let cache = cache::store(&self.config.prompt_cache_store)?;
+            prompts::cache::replace_revision(
+                &cache,
+                self.config.base_url(),
+                self.config.public_key.as_deref().unwrap_or_default(),
+                name,
+            )
+            .await
+        };
+
+        if let Err(error) = replaced.await {
+            tracing::warn!(
+                target: "langfuse",
+                "cached versions of the prompt `{name}` may be served until they expire, because the cache failed: {error}",
+            );
         }
     }
 }

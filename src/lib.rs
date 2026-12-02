@@ -19,6 +19,6 @@ pub use ingestion::{Delivery, FlushReport};
 pub use observation::{
     Generation, Kind, Observation, ObservationBuilder, ObservationHandle, TraceAttributes, TraceCarrier,
 };
-pub use prompts::{ChatEntry, ChatMessage, ChatPrompt, Prompt, TextPrompt};
+pub use prompts::{ChatEntry, ChatMessage, ChatPrompt, NewPrompt, Prompt, TextPrompt};
 pub use provider::LangfuseServiceProvider;
 pub use score::Score;

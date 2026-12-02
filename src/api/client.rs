@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use laravel::http::Method;
 use laravel::http::client::{Backoff, Client, Error, PendingRequest, reqwest};
 
 use crate::config::LangfuseConfig;
@@ -45,12 +46,30 @@ impl ApiClient {
     /// A `GET` request to `path` under the base URL, attempted again while Langfuse is
     /// unreachable, answers `429` or fails with a `5xx`, all within `LANGFUSE_TIMEOUT`.
     pub(crate) fn get(&self, path: &str) -> PendingRequest {
-        self.http
-            .get(format!("{{+base_url}}{path}"))
-            .url_parameters([("base_url", self.base_url.as_str())])
-            .total_timeout(self.timeout)
+        self.request(Method::GET, path)
             .retry(ATTEMPTS, Backoff::exponential(FIRST_RETRY_DELAY))
             .retry_when(|error, _attempt| is_transient(error))
+    }
+
+    /// A `POST` request to `path` under the base URL, sent once within `LANGFUSE_TIMEOUT`, that
+    /// fails for a response outside `2xx`.
+    pub(crate) fn post(&self, path: &str) -> PendingRequest {
+        self.request(Method::POST, path)
+    }
+
+    /// A `PATCH` request to `path` under the base URL, sent once within `LANGFUSE_TIMEOUT`, that
+    /// fails for a response outside `2xx`.
+    pub(crate) fn patch(&self, path: &str) -> PendingRequest {
+        self.request(Method::PATCH, path)
+    }
+
+    // Only reads are retried: a write that reached Langfuse before failing would be made twice.
+    fn request(&self, method: Method, path: &str) -> PendingRequest {
+        self.http
+            .request(method, format!("{{+base_url}}{path}"))
+            .url_parameters([("base_url", self.base_url.as_str())])
+            .total_timeout(self.timeout)
+            .ensure_successful()
     }
 }
 

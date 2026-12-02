@@ -149,6 +149,102 @@ impl ChatMessage {
     }
 }
 
+/// A new version of a prompt, created with `langfuse.prompts().create(prompt).await?`. Creating a
+/// version of a prompt that doesn't exist yet creates the prompt.
+///
+/// ```
+/// use langfuse::{ChatEntry, ChatMessage, NewPrompt};
+/// use serde_json::json;
+///
+/// let text = NewPrompt::text("support", "Help {{name}}.")
+///     .labels(["production"])
+///     .config(json!({"model": "gpt-4o"}))
+///     .commit_message("Greet customers by name");
+///
+/// let chat = NewPrompt::chat(
+///     "support",
+///     [
+///         ChatEntry::Message(ChatMessage::new("system", "You help {{name}}.")),
+///         ChatEntry::Placeholder { name: "history".to_owned() },
+///     ],
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewPrompt {
+    name: String,
+    #[serde(flatten)]
+    template: NewTemplate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", content = "prompt", rename_all = "lowercase")]
+enum NewTemplate {
+    Text(String),
+    Chat(#[serde(serialize_with = "raw_entries")] Vec<ChatEntry>),
+}
+
+impl NewPrompt {
+    /// A text prompt `name`, including any folders, such as `support/refunds`, whose template
+    /// may use `{{variables}}`.
+    pub fn text(name: impl Into<String>, template: impl Into<String>) -> Self {
+        Self::new(name.into(), NewTemplate::Text(template.into()))
+    }
+
+    /// A chat prompt `name`, including any folders, made of messages and placeholders.
+    pub fn chat(name: impl Into<String>, entries: impl IntoIterator<Item = ChatEntry>) -> Self {
+        Self::new(name.into(), NewTemplate::Chat(entries.into_iter().collect()))
+    }
+
+    fn new(name: String, template: NewTemplate) -> Self {
+        Self {
+            name,
+            template,
+            labels: None,
+            tags: None,
+            config: None,
+            commit_message: None,
+        }
+    }
+
+    /// Labels for the new version, such as `production`. Langfuse moves each label here from the
+    /// version that had it.
+    pub fn labels(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.labels = Some(labels.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Tags for the prompt, which apply to all of its versions.
+    pub fn tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tags = Some(tags.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// The new version's config, such as the model and its parameters.
+    pub fn config(mut self, config: Value) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// A message describing what changed in the new version.
+    pub fn commit_message(mut self, message: impl Into<String>) -> Self {
+        self.commit_message = Some(message.into());
+        self
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// An entry as Langfuse sends it: a placeholder has the type `placeholder` and a name, and a
 /// message has a role and content.
 #[derive(Serialize, Deserialize)]
