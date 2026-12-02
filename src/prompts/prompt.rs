@@ -1,5 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// A version of a prompt from Langfuse's prompt management, fetched with
 /// `langfuse.prompts().get("support").fetch().await?`.
@@ -58,6 +58,22 @@ impl Prompt {
         })
     }
 
+    /// Version 1 of the text prompt `name`, labelled `production`, as a fake serves it.
+    pub(crate) fn text_stub(name: String, template: String) -> Self {
+        Self::Text(TextPrompt {
+            details: Details::stub(name),
+            template,
+        })
+    }
+
+    /// Version 1 of the chat prompt `name`, labelled `production`, as a fake serves it.
+    pub(crate) fn chat_stub(name: String, entries: Vec<ChatEntry>) -> Self {
+        Self::Chat(ChatPrompt {
+            details: Details::stub(name),
+            entries,
+        })
+    }
+
     fn details(&self) -> &Details {
         match self {
             Self::Text(prompt) => &prompt.details,
@@ -88,6 +104,17 @@ impl Details {
             tags: Vec::new(),
             config: Value::Null,
             is_fallback: true,
+        }
+    }
+
+    fn stub(name: String) -> Self {
+        Self {
+            name,
+            version: 1,
+            labels: vec!["production".to_owned()],
+            tags: Vec::new(),
+            config: Value::Object(Map::new()),
+            is_fallback: false,
         }
     }
 }

@@ -11,6 +11,7 @@ use crate::ingestion::{FlushReport, Ingestion};
 use crate::mask::Mask;
 use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Scope, TraceAttributes, TraceCarrier};
 use crate::score::Score;
+use crate::testing::Fake;
 
 /// The Langfuse service, resolved from the container with `Inject<Langfuse>`.
 #[derive(Debug)]
@@ -22,6 +23,8 @@ pub struct Langfuse {
     api: Option<ApiClient>,
     /// Whether [`shutdown`](Self::shutdown) was called, after which nothing more is sent.
     shut_down: AtomicBool,
+    /// What [`Langfuse::fake`] records and the prompts it serves, instead of calling Langfuse.
+    pub(crate) fake: Option<Fake>,
 }
 
 impl Langfuse {
@@ -33,6 +36,22 @@ impl Langfuse {
             mask,
             ingestion: OnceLock::new(),
             shut_down: AtomicBool::new(false),
+            fake: None,
+        }
+    }
+
+    /// A service that records into `fake` rather than send anything to Langfuse, whatever the
+    /// Langfuse settings say.
+    pub(crate) fn faking(fake: Fake) -> Self {
+        let config = LangfuseConfig::default();
+        Self {
+            ingestion: OnceLock::from(Arc::new(Ingestion::recording(&config, fake.recording()))),
+            api: None,
+            shut_down: AtomicBool::new(false),
+            config,
+            service_name: String::new(),
+            mask: Mask::default(),
+            fake: Some(fake),
         }
     }
 
@@ -192,7 +211,7 @@ impl Langfuse {
     /// `langfuse.prompts().get("support").label("staging").fetch().await?`. It works while
     /// tracing is disabled, as long as both keys are set.
     pub fn prompts(&self) -> Prompts<'_> {
-        Prompts::new(self.api.as_ref(), &self.config)
+        Prompts::new(self.api.as_ref(), &self.config, self.fake.as_ref())
     }
 
     /// Sends every finished observation and queued score now and reports what happened to the
@@ -230,9 +249,10 @@ impl Langfuse {
     }
 
     /// Where finished observations go, started on first use, or `None` after shutting down or
-    /// when tracing is disabled.
+    /// when tracing is disabled in a service that isn't a fake.
     pub(crate) fn ingestion(&self) -> Option<Arc<Ingestion>> {
-        (!self.shut_down.load(Ordering::Relaxed) && self.is_tracing_enabled()).then(|| {
+        let shut_down = self.shut_down.load(Ordering::Relaxed);
+        (!shut_down && (self.fake.is_some() || self.is_tracing_enabled())).then(|| {
             self.ingestion
                 .get_or_init(|| Arc::new(Ingestion::start(&self.config, &self.service_name, self.mask.clone())))
                 .clone()

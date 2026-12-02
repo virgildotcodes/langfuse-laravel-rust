@@ -7,17 +7,19 @@ use super::ApiClient;
 use crate::config::LangfuseConfig;
 use crate::error::Error;
 use crate::prompts::{self, ChatMessage, NewPrompt, Prompt};
+use crate::testing::Fake;
 
 /// Langfuse's prompt management, from `langfuse.prompts()`.
 #[derive(Debug, Clone, Copy)]
 pub struct Prompts<'a> {
     api: Option<&'a ApiClient>,
     config: &'a LangfuseConfig,
+    fake: Option<&'a Fake>,
 }
 
 impl<'a> Prompts<'a> {
-    pub(crate) fn new(api: Option<&'a ApiClient>, config: &'a LangfuseConfig) -> Self {
-        Self { api, config }
+    pub(crate) fn new(api: Option<&'a ApiClient>, config: &'a LangfuseConfig, fake: Option<&'a Fake>) -> Self {
+        Self { api, config, fake }
     }
 
     /// A request for the prompt `name`, including any folders, such as `support/refunds`. It
@@ -27,6 +29,7 @@ impl<'a> Prompts<'a> {
         PromptRequest {
             api: self.api,
             config: self.config,
+            fake: self.fake,
             name: name.into(),
             label: None,
             version: None,
@@ -108,6 +111,7 @@ impl<'a> Prompts<'a> {
 pub struct PromptRequest<'a> {
     api: Option<&'a ApiClient>,
     config: &'a LangfuseConfig,
+    fake: Option<&'a Fake>,
     name: String,
     label: Option<String>,
     version: Option<u32>,
@@ -178,6 +182,9 @@ impl PromptRequest<'_> {
     }
 
     async fn fetch_version(&self) -> Result<Prompt, Error> {
+        if let Some(fake) = self.fake {
+            return fake.prompt(&self.name, self.selection());
+        }
         let api = self.api.ok_or(Error::ApiDisabled)?;
         let selection = self.selection();
         let ttl = self.cache_ttl.unwrap_or(self.config.prompt_cache_ttl);

@@ -19,6 +19,7 @@ pub use report::{Delivery, FlushReport};
 
 use crate::config::LangfuseConfig;
 use crate::mask::Mask;
+use crate::testing::Recording;
 use backlog::Backlog;
 use exporter::{LangfuseSpanExporter, Progress};
 use report::Tally;
@@ -31,21 +32,35 @@ const QUEUE_SIZE: usize = 2048;
 /// How long shutting down waits for observations and scores to be sent, together.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The background delivery of finished observations and scores, started when the first one is
-/// sent and shut down when it's dropped.
+/// Where finished observations and scores go: Langfuse, from background threads started when the
+/// first one is sent and shut down when it's dropped, or a fake's recording.
 #[derive(Debug)]
 pub(crate) struct Ingestion {
-    processor: BatchSpanProcessor,
-    /// The observations waiting in the processor's queue, counted so the ones a full queue drops
-    /// are reported.
-    backlog: Arc<Backlog>,
     /// The environment and release, which Langfuse reads from every observation.
     deployment: Vec<KeyValue>,
-    tally: Arc<Tally>,
     /// What payloads are rewritten with before they're exported.
     mask: Mask,
     /// The environment scores are recorded in.
     environment: String,
+    sink: Sink,
+}
+
+#[derive(Debug)]
+enum Sink {
+    Langfuse(Box<Workers>),
+    /// [`Langfuse::fake`](crate::Langfuse::fake)'s memory, which holds each observation as soon
+    /// as it ends, so tests can assert on it without flushing.
+    Recording(Arc<Recording>),
+}
+
+/// The threads that send observations and scores to Langfuse.
+#[derive(Debug)]
+struct Workers {
+    processor: BatchSpanProcessor,
+    /// The observations waiting in the processor's queue, counted so the ones a full queue drops
+    /// are reported.
+    backlog: Arc<Backlog>,
+    tally: Arc<Tally>,
     /// When shutting down gives up, shared with both transports so no request or retry starts
     /// after it.
     shutdown_deadline: Arc<OnceLock<Instant>>,
@@ -58,6 +73,75 @@ pub(crate) struct Ingestion {
 
 impl Ingestion {
     pub(crate) fn start(config: &LangfuseConfig, service_name: &str, mask: Mask) -> Self {
+        Self::new(
+            config,
+            mask,
+            Sink::Langfuse(Box::new(Workers::start(config, service_name))),
+        )
+    }
+
+    /// Ingestion that keeps everything in `recording` instead of sending it.
+    pub(crate) fn recording(config: &LangfuseConfig, recording: Arc<Recording>) -> Self {
+        Self::new(config, Mask::default(), Sink::Recording(recording))
+    }
+
+    fn new(config: &LangfuseConfig, mask: Mask, sink: Sink) -> Self {
+        Self {
+            deployment: deployment(config).collect(),
+            mask,
+            environment: config.environment.clone(),
+            sink,
+        }
+    }
+
+    pub(crate) fn mask(&self) -> &Mask {
+        &self.mask
+    }
+
+    pub(crate) fn export(&self, mut span: SpanData) {
+        span.attributes.extend(self.deployment.iter().cloned());
+        match &self.sink {
+            Sink::Langfuse(workers) => workers.export(span),
+            Sink::Recording(recording) => recording.observation(span),
+        }
+    }
+
+    pub(crate) fn environment(&self) -> &str {
+        &self.environment
+    }
+
+    /// Queues `score`, a body the scores endpoint accepts, for the next batch.
+    pub(crate) fn score(&self, score: Value) {
+        match &self.sink {
+            Sink::Langfuse(workers) => workers.score(score),
+            Sink::Recording(recording) => recording.score(score),
+        }
+    }
+
+    /// Sends every queued observation and score, waiting for both to finish.
+    pub(crate) fn flush(&self) -> FlushReport {
+        match &self.sink {
+            Sink::Langfuse(workers) => workers.flush(),
+            Sink::Recording(_) => FlushReport::default(),
+        }
+    }
+
+    /// Sends every queued observation and score and stops sending. See [`Workers::shutdown`].
+    pub(crate) fn shutdown(&self) {
+        if let Sink::Langfuse(workers) = &self.sink {
+            workers.shutdown();
+        }
+    }
+}
+
+impl Drop for Ingestion {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl Workers {
+    fn start(config: &LangfuseConfig, service_name: &str) -> Self {
         let tally = Arc::new(Tally::default());
         let queue_size = QUEUE_SIZE.max(config.flush_at);
         let backlog = Arc::new(Backlog::new("observations", queue_size));
@@ -82,10 +166,7 @@ impl Ingestion {
         Self {
             processor: BatchSpanProcessor::new(exporter, batching),
             backlog,
-            deployment: deployment(config).collect(),
             tally,
-            mask,
-            environment: config.environment.clone(),
             scores: Scores::new(config, queue_size, shutdown_deadline.clone()),
             shutdown_deadline,
             progress,
@@ -93,39 +174,28 @@ impl Ingestion {
         }
     }
 
-    pub(crate) fn mask(&self) -> &Mask {
-        &self.mask
-    }
-
-    pub(crate) fn export(&self, mut span: SpanData) {
+    fn export(&self, span: SpanData) {
         if self.is_stopped() {
             return;
         }
         // The processor drops spans from a full queue without a word, so the backlog, which
         // counts at least as many as the queue holds, turns them away first.
-        if !self.backlog.admit() {
+        if self.backlog.admit() {
+            self.processor.on_end(span);
+            self.progress.queue();
+        } else {
             self.tally.failed(1);
-            return;
         }
-        span.attributes.extend(self.deployment.iter().cloned());
-        self.processor.on_end(span);
-        self.progress.queue();
     }
 
-    pub(crate) fn environment(&self) -> &str {
-        &self.environment
-    }
-
-    /// Queues `score`, a body the scores endpoint accepts, for the next batch.
-    pub(crate) fn score(&self, score: Value) {
-        if self.is_stopped() {
-            return;
+    fn score(&self, score: Value) {
+        if !self.is_stopped() {
+            self.scores.push(score);
         }
-        self.scores.push(score);
     }
 
     /// Sends every queued observation and score, waiting for both to finish.
-    pub(crate) fn flush(&self) -> FlushReport {
+    fn flush(&self) -> FlushReport {
         if self.is_stopped() {
             return self.report();
         }
@@ -155,7 +225,7 @@ impl Ingestion {
     /// It never needs an async runtime, so it also runs when a console command drops the
     /// application after its runtime has shut down. An export still waiting for Langfuse at the
     /// deadline is left to finish on its own thread, which ends with the process.
-    pub(crate) fn shutdown(&self) {
+    fn shutdown(&self) {
         if self.stopped.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -183,12 +253,6 @@ impl Ingestion {
             observations: self.tally.take(),
             scores: self.scores.report(),
         }
-    }
-}
-
-impl Drop for Ingestion {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }
 

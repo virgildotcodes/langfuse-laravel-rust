@@ -10,6 +10,7 @@ mod observation;
 mod prompts;
 mod provider;
 mod score;
+mod testing;
 
 pub use api::{PromptRequest, PromptSelection, Prompts};
 pub use client::Langfuse;
@@ -22,3 +23,4 @@ pub use observation::{
 pub use prompts::{ChatEntry, ChatMessage, ChatPrompt, NewPrompt, Prompt, TextPrompt};
 pub use provider::LangfuseServiceProvider;
 pub use score::Score;
+pub use testing::RecordedObservation;

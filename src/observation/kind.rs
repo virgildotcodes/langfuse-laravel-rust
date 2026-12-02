@@ -19,6 +19,19 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub(crate) const ALL: [Self; 10] = [
+        Self::Span,
+        Self::Generation,
+        Self::Event,
+        Self::Embedding,
+        Self::Agent,
+        Self::Tool,
+        Self::Chain,
+        Self::Retriever,
+        Self::Guardrail,
+        Self::Evaluator,
+    ];
+
     /// The value of the `langfuse.observation.type` attribute.
     pub fn as_str(self) -> &'static str {
         match self {
