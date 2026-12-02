@@ -11,6 +11,7 @@ use super::kind::{Generation, Kind};
 use super::scope::{Scope, TraceCarrier};
 use super::state::{Details, Ending, Observation, payload};
 use crate::client::Langfuse;
+use crate::prompts::Prompt;
 
 /// An observation about to start, created with `langfuse.span(name)` or another observation type.
 ///
@@ -137,6 +138,13 @@ impl ObservationBuilder<'_, Generation> {
     /// They must serialize to a JSON object.
     pub fn model_parameters(mut self, parameters: impl Serialize) -> Self {
         self.details.model.set_parameters(parameters);
+        self
+    }
+
+    /// Links the generation to the prompt version it uses, so Langfuse shows the generations of
+    /// each version. A [fallback](Prompt::is_fallback) isn't linked, as it has no version there.
+    pub fn prompt(mut self, prompt: &Prompt) -> Self {
+        self.details.model.link_prompt(prompt);
         self
     }
 }

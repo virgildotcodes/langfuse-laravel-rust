@@ -108,3 +108,14 @@ pub fn named<'a>(spans: &'a [Span], name: &str) -> &'a Span {
         _ => panic!("expected one span named {name:?}, got {spans:?}"),
     }
 }
+
+/// The integer value of the attribute `key`, if there is one.
+pub fn int_attribute(attributes: &[KeyValue], key: &str) -> Option<i64> {
+    attributes
+        .iter()
+        .find(|attribute| attribute.key == key)
+        .and_then(|attribute| match attribute.value.as_ref()?.value.as_ref()? {
+            Value::IntValue(value) => Some(*value),
+            _ => None,
+        })
+}

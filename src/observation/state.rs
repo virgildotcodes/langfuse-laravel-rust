@@ -16,6 +16,7 @@ use super::kind::{Generation, Kind};
 use super::scope::{Parent, Scope, host_span};
 use crate::ingestion::Ingestion;
 use crate::mask::Mask;
+use crate::prompts::Prompt;
 use crate::score::Score;
 
 /// An open observation, handed to the work it observes.
@@ -123,10 +124,13 @@ pub(crate) struct Model {
     usage: Option<BTreeMap<String, u64>>,
     cost: Option<BTreeMap<String, f64>>,
     completion_start_time: Option<SystemTime>,
+    /// The name and version of the prompt it used.
+    prompt: Option<(String, u32)>,
 }
 
 impl Model {
     fn attributes(self) -> impl Iterator<Item = KeyValue> {
+        let (prompt_name, prompt_version) = self.prompt.unzip();
         [
             self.name
                 .map(|name| KeyValue::new("langfuse.observation.model.name", name)),
@@ -143,9 +147,19 @@ impl Model {
             self.completion_start_time
                 .and_then(iso_8601)
                 .map(|time| KeyValue::new("langfuse.observation.completion_start_time", time)),
+            prompt_name.map(|name| KeyValue::new("langfuse.observation.prompt.name", name)),
+            prompt_version.map(|version| KeyValue::new("langfuse.observation.prompt.version", i64::from(version))),
         ]
         .into_iter()
         .flatten()
+    }
+
+    pub(crate) fn link_prompt(&mut self, prompt: &Prompt) {
+        if prompt.is_fallback() {
+            tracing::debug!(target: "langfuse", "the fallback for the prompt `{}` isn't linked", prompt.name());
+            return;
+        }
+        self.prompt = Some((prompt.name().to_owned(), prompt.version()));
     }
 
     pub(crate) fn set_parameters(&mut self, parameters: impl Serialize) {
@@ -450,6 +464,12 @@ impl Observation<Generation> {
     /// Records when the model started returning its answer, such as the first streamed chunk.
     pub fn completion_start_time(&self, time: SystemTime) {
         self.update(|state| state.details.model.completion_start_time = Some(time));
+    }
+
+    /// Links the generation to the prompt version it used, replacing any earlier link. A
+    /// [fallback](Prompt::is_fallback) isn't linked, as it has no version in Langfuse.
+    pub fn prompt(&self, prompt: &Prompt) {
+        self.update(|state| state.details.model.link_prompt(prompt));
     }
 }
 
