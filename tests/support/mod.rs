@@ -1,0 +1,121 @@
+// Each test binary uses a different part of the support code.
+#![allow(dead_code)]
+
+pub mod host;
+pub mod stub;
+
+use langfuse::LangfuseServiceProvider;
+use laravel::foundation::ApplicationBuilder;
+use laravel::testing::prelude::*;
+use opentelemetry_proto::tonic::common::v1::KeyValue;
+use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::tonic::trace::v1::Span;
+
+const LANGFUSE_VARIABLES: [&str; 16] = [
+    "LANGFUSE_PUBLIC_KEY",
+    "LANGFUSE_SECRET_KEY",
+    "LANGFUSE_BASE_URL",
+    "LANGFUSE_HOST",
+    "LANGFUSE_TRACING_ENABLED",
+    "LANGFUSE_TRACING_ENVIRONMENT",
+    "LANGFUSE_RELEASE",
+    "LANGFUSE_SAMPLE_RATE",
+    "LANGFUSE_TRACE_LINK",
+    "LANGFUSE_FLUSH_AT",
+    "LANGFUSE_FLUSH_INTERVAL",
+    "LANGFUSE_TIMEOUT",
+    "LANGFUSE_OTEL_COMPRESSION",
+    "LANGFUSE_PROMPT_CACHE_STORE",
+    "LANGFUSE_PROMPT_CACHE_TTL",
+    "LANGFUSE_PROMPT_CACHE_GRACE",
+];
+
+const KEYS: [(&str, &str); 2] = [
+    ("LANGFUSE_PUBLIC_KEY", "pk-lf-test"),
+    ("LANGFUSE_SECRET_KEY", "sk-lf-test"),
+];
+
+/// A test application whose Langfuse settings come only from the test, never the developer's
+/// environment.
+pub fn configure() -> ApplicationBuilder {
+    configure_with(LangfuseServiceProvider::default())
+}
+
+/// A test application like [`configure`]'s that registers Langfuse with `provider`.
+pub fn configure_with(provider: LangfuseServiceProvider) -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(LANGFUSE_VARIABLES.map(|name| (name, "")))
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+}
+
+pub fn with_keys() -> ApplicationBuilder {
+    configure().with_envs(KEYS)
+}
+
+/// A test application that sends everything to `stub`.
+pub fn exporting_to(stub: &stub::Stub) -> ApplicationBuilder {
+    exporting_with(stub, LangfuseServiceProvider::default())
+}
+
+/// A test application that registers Langfuse with `provider` and sends everything to `stub`.
+pub fn exporting_with(stub: &stub::Stub, provider: LangfuseServiceProvider) -> ApplicationBuilder {
+    configure_with(provider)
+        .with_envs(KEYS)
+        .with_env("LANGFUSE_BASE_URL", stub.url())
+}
+
+/// The string value of the attribute `key`, if there is one.
+pub fn string_attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str> {
+    attributes
+        .iter()
+        .find(|attribute| attribute.key == key)
+        .and_then(|attribute| match attribute.value.as_ref()?.value.as_ref()? {
+            Value::StringValue(value) => Some(value.as_str()),
+            _ => None,
+        })
+}
+
+/// The boolean value of the attribute `key`, if there is one.
+pub fn bool_attribute(attributes: &[KeyValue], key: &str) -> Option<bool> {
+    attributes
+        .iter()
+        .find(|attribute| attribute.key == key)
+        .and_then(|attribute| match attribute.value.as_ref()?.value.as_ref()? {
+            Value::BoolValue(value) => Some(*value),
+            _ => None,
+        })
+}
+
+/// Every span the stub has received, after waiting for the first export.
+pub fn exported_spans(stub: &stub::Stub) -> Vec<Span> {
+    stub.wait_for(1);
+    stub.requests()
+        .iter()
+        .flat_map(|request| request.export().resource_spans)
+        .flat_map(|resource| resource.scope_spans)
+        .flat_map(|scope| scope.spans)
+        .collect()
+}
+
+/// The one span called `name`.
+pub fn named<'a>(spans: &'a [Span], name: &str) -> &'a Span {
+    let mut matching = spans.iter().filter(|span| span.name == name);
+    match (matching.next(), matching.next()) {
+        (Some(span), None) => span,
+        _ => panic!("expected one span named {name:?}, got {spans:?}"),
+    }
+}
+
+/// The integer value of the attribute `key`, if there is one.
+pub fn int_attribute(attributes: &[KeyValue], key: &str) -> Option<i64> {
+    attributes
+        .iter()
+        .find(|attribute| attribute.key == key)
+        .and_then(|attribute| match attribute.value.as_ref()?.value.as_ref()? {
+            Value::IntValue(value) => Some(*value),
+            _ => None,
+        })
+}

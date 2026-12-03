@@ -1,0 +1,31 @@
+use crate::api::PromptSelection;
+
+/// Errors from the Langfuse integration.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum Error {
+    /// The Langfuse settings can't work, so the application doesn't boot.
+    #[error("the Langfuse configuration is invalid:{}", .0.iter().map(|problem| format!("\n  - {problem}")).collect::<String>())]
+    InvalidConfig(Vec<String>),
+
+    /// The Langfuse API, such as prompt management, needs both keys, and they aren't both set.
+    #[error("the Langfuse API is off because `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` aren't both set")]
+    ApiDisabled,
+
+    /// Langfuse has no version of the prompt `name` matching `selection`.
+    #[error("Langfuse has no prompt `{name}` {selection}")]
+    PromptNotFound {
+        /// The prompt's name, including any folders.
+        name: String,
+        /// The label or version that was asked for.
+        selection: PromptSelection,
+    },
+
+    /// A request to the Langfuse API failed, such as when Langfuse couldn't be reached, rejected
+    /// the keys or sent a response that isn't understood.
+    #[error("the request to the Langfuse API failed: {0}")]
+    Api(#[from] laravel::http::client::Error),
+
+    /// The prompt cache store couldn't be read or written.
+    #[error("the Langfuse prompt cache failed: {0}")]
+    Cache(laravel::Error),
+}
