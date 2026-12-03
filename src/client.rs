@@ -25,6 +25,8 @@ pub struct Langfuse {
     api: Option<ApiClient>,
     /// Whether [`shutdown`](Self::shutdown) was called, after which nothing more is sent.
     shut_down: AtomicBool,
+    /// The id of the project the keys belong to, once Langfuse has told it.
+    project_id: OnceLock<String>,
     /// What [`Langfuse::fake`] records and the prompts it serves, instead of calling Langfuse.
     pub(crate) fake: Option<Fake>,
 }
@@ -38,6 +40,7 @@ impl Langfuse {
             mask,
             ingestion: OnceLock::new(),
             shut_down: AtomicBool::new(false),
+            project_id: OnceLock::new(),
             fake: None,
         }
     }
@@ -50,6 +53,7 @@ impl Langfuse {
             ingestion: OnceLock::from(Arc::new(Ingestion::recording(&config, fake.recording()))),
             api: None,
             shut_down: AtomicBool::new(false),
+            project_id: OnceLock::new(),
             config,
             service_name: String::new(),
             mask: Mask::default(),
@@ -244,20 +248,32 @@ impl Langfuse {
 
     /// Checks the keys with Langfuse and returns the project they belong to, asking Langfuse
     /// each time it's called. Useful at startup or in a health check, as recording observations
-    /// and scores never reports rejected keys to the caller.
+    /// and scores never reports rejected keys to the caller. Experiments link to their results in
+    /// the project it finds.
     ///
     /// # Errors
     ///
     /// [`Error::NoProject`] when the keys belong to no project, and otherwise as
     /// [`Projects::get`](crate::Projects::get).
     pub async fn auth_check(&self) -> Result<Project, Error> {
-        self.api()
+        let project = self
+            .api()
             .projects()
             .get()
             .await?
             .into_iter()
             .next()
-            .ok_or(Error::NoProject)
+            .ok_or(Error::NoProject)?;
+        let _ = self.project_id.set(project.id().to_owned());
+        Ok(project)
+    }
+
+    /// The id of the project the keys belong to, asking Langfuse only until it has answered once.
+    pub(crate) async fn project_id(&self) -> Result<String, Error> {
+        match self.project_id.get() {
+            Some(id) => Ok(id.clone()),
+            None => Ok(self.auth_check().await?.id().to_owned()),
+        }
     }
 
     /// Sends every finished observation and queued score now and reports what happened to the
@@ -294,11 +310,18 @@ impl Langfuse {
         details
     }
 
-    /// Where finished observations go, started on first use, or `None` after shutting down or
-    /// when tracing is disabled in a service that isn't a fake.
-    pub(crate) fn ingestion(&self) -> Option<Arc<Ingestion>> {
+    /// Whether observations and scores recorded now would be sent, or kept by a fake: not after
+    /// shutting down, nor when tracing is disabled in a service that isn't a fake. Unlike
+    /// [`ingestion`](Self::ingestion), it never starts sending.
+    pub(crate) fn can_export(&self) -> bool {
         let shut_down = self.shut_down.load(Ordering::Relaxed);
-        (!shut_down && (self.fake.is_some() || self.is_tracing_enabled())).then(|| {
+        !shut_down && (self.fake.is_some() || self.is_tracing_enabled())
+    }
+
+    /// Where finished observations go, started on first use, or `None` when nothing
+    /// [can be exported](Self::can_export).
+    pub(crate) fn ingestion(&self) -> Option<Arc<Ingestion>> {
+        self.can_export().then(|| {
             self.ingestion
                 .get_or_init(|| Arc::new(Ingestion::start(&self.config, &self.service_name, self.mask.clone())))
                 .clone()

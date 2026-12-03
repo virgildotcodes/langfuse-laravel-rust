@@ -22,6 +22,7 @@ const NO_INPUT: &str = "the experiment item has no input";
 pub(super) struct Experiment<'a> {
     pub(super) langfuse: &'a Langfuse,
     pub(super) id: String,
+    pub(super) url: Option<String>,
     pub(super) name: String,
     pub(super) run_name: String,
     pub(super) description: Option<String>,
@@ -29,13 +30,53 @@ pub(super) struct Experiment<'a> {
     pub(super) task: ExperimentTask<'a>,
 }
 
-/// The experiment id set explicitly, which mustn't be blank, or a random one.
-pub(super) fn experiment_id(explicit: Option<String>) -> Result<String, Error> {
+/// The experiment id set explicitly, if any, which mustn't be blank.
+pub(super) fn explicit_id(explicit: Option<String>) -> Result<Option<String>, Error> {
     match explicit {
         Some(id) if id.trim().is_empty() => Err(Error::InvalidExperiment("its experiment id is blank".to_owned())),
-        Some(id) => Ok(id),
-        None => Ok(format!("{:016x}", rand::random::<u64>())),
+        explicit => Ok(explicit),
     }
+}
+
+/// An experiment id for a run without one.
+pub(super) fn random_id() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+/// The id of the project the run's items go to, or `None` when they can't be sent or, with a
+/// warning, when Langfuse can't tell it.
+pub(super) async fn project_id(langfuse: &Langfuse) -> Option<String> {
+    if !langfuse.can_export() {
+        return None;
+    }
+
+    langfuse
+        .project_id()
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(target: "langfuse", "the experiment can't link to its results, as its project is unknown: {error}");
+        })
+        .ok()
+}
+
+/// The page comparing the run's results in Langfuse.
+pub(super) fn experiment_url(langfuse: &Langfuse, project_id: &str, experiment_id: &str) -> String {
+    format!(
+        "{}/project/{project_id}/experiments/results?baseline={}",
+        langfuse.base_url(),
+        percent_encoded(experiment_id)
+    )
+}
+
+/// `text` with every byte except unreserved URL characters percent-encoded, so it's one query
+/// value whatever it holds.
+fn percent_encoded(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(byte).to_string(),
+            byte => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 /// `name` and the current time, which tests can move in the application's context; outside it,
@@ -66,6 +107,7 @@ impl Experiment<'_> {
             run_name: self.run_name,
             description: self.description,
             experiment_id: self.id,
+            experiment_url: self.url,
             items: items.into_iter().flatten().collect(),
             failures: failures.into_iter().filter_map(Result::err).collect(),
             delivery,

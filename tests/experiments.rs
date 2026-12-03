@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use langfuse::{Error, ExperimentItem, ExperimentResult, Langfuse, LangfuseServiceProvider, TraceCarrier};
 use laravel::container::Inject;
+use laravel::http::client::{self, HttpFake};
 use laravel::queue::{Queueable, job};
 use laravel::time::Timestamp;
 use opentelemetry_proto::tonic::trace::v1::Span;
@@ -11,7 +12,8 @@ use serde_json::{Value, json};
 use support::host::Host;
 use support::stub::Stub;
 use support::{
-    TRACES_PATH, bool_attribute, configure, exported_spans, exporting_to, exporting_with, in_app, string_attribute,
+    PROJECT_ID, TRACES_PATH, answer_projects, bool_attribute, configure, exported_spans, exporting_to, exporting_with,
+    in_app, in_experiment_app, openapi, string_attribute, with_keys,
 };
 
 const RUN: &str = "experiment-item-run";
@@ -71,6 +73,18 @@ fn is_lowercase_hex(id: &str, length: usize) -> bool {
     id.len() == length && id.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
+/// How many project lookups Laravel's HTTP client sent, each checked against the pinned spec.
+fn project_lookups(http: &HttpFake) -> usize {
+    let sent = http.sent();
+    for request in &sent {
+        openapi::check_request(request.method().as_str(), request.url(), request.body())
+            .unwrap_or_else(|problem| panic!("{problem}"));
+    }
+    sent.iter()
+        .filter(|request| request.url().ends_with("/api/public/projects"))
+        .count()
+}
+
 /// Starts its observation as a child of the observation `carrier` was captured in.
 #[derive(Queueable)]
 struct ContinueItem {
@@ -103,7 +117,7 @@ async fn continue_item(langfuse: &Langfuse, carrier: Option<TraceCarrier>) {
 async fn each_item_runs_in_its_own_trace_under_a_run_and_task_observation() {
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         let result = langfuse
             .experiment("capitals")
             .on_items([ExperimentItem::new("France"), ExperimentItem::new("Japan")])
@@ -148,7 +162,6 @@ async fn each_item_runs_in_its_own_trace_under_a_run_and_task_observation() {
             "{}",
             result.experiment_id()
         );
-        assert_eq!(result.experiment_url(), None);
     })
     .await;
 }
@@ -161,6 +174,7 @@ async fn experiment_attributes_reach_every_observation_in_an_item() {
 
     let result = app
         .scope(async || {
+            let _projects = answer_projects();
             langfuse
                 .experiment("capitals")
                 .run_name("capitals run 1")
@@ -264,7 +278,7 @@ async fn experiment_observations_carry_one_sdk_experiment_environment() {
         ("LANGFUSE_RELEASE", "v1.2.3"),
     ]);
 
-    in_app(builder, async |_, langfuse| {
+    in_experiment_app(builder, async |_, langfuse| {
         langfuse
             .experiment("capitals")
             .on_items([ExperimentItem::new("France")])
@@ -313,7 +327,7 @@ async fn items_leave_the_host_trace_and_record_its_id() {
     let host = Host::start();
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         host.in_request(
             langfuse
                 .experiment("capitals")
@@ -349,7 +363,7 @@ async fn items_leave_the_host_trace_and_record_its_id() {
 async fn items_ignore_an_enclosing_observation() {
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         langfuse
             .agent("operator")
             .run(async |_| {
@@ -377,7 +391,7 @@ async fn items_ignore_an_enclosing_observation() {
 async fn items_do_not_inherit_request_identity() {
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         langfuse.identify("operator");
         let result = langfuse
             .experiment("capitals")
@@ -412,7 +426,7 @@ async fn items_do_not_inherit_request_identity() {
 async fn items_are_exported_whatever_the_sample_rate() {
     let stub = Stub::start();
 
-    in_app(
+    in_experiment_app(
         exporting_to(&stub).with_env("LANGFUSE_SAMPLE_RATE", "0"),
         async |_, langfuse| {
             langfuse.span("outside").run_infallible(async |_| ()).await;
@@ -439,7 +453,7 @@ async fn items_are_exported_whatever_the_sample_rate() {
 async fn a_failed_task_is_reported_and_other_items_continue() {
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         let result = langfuse
             .experiment("capitals")
             .on_items([
@@ -480,7 +494,7 @@ async fn items_without_input_fail() {
     let stub = Stub::start();
     let calls = AtomicUsize::new(0);
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         let result = langfuse
             .experiment("capitals")
             .on_items([ExperimentItem::new(Value::Null).id("empty")])
@@ -513,7 +527,7 @@ async fn items_without_input_fail() {
 async fn local_item_ids_hash_their_input() {
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         let result = langfuse
             .experiment("capitals")
             .on_items([
@@ -565,7 +579,7 @@ async fn expected_output_and_experiment_metadata_are_masked() {
     let stub = Stub::start();
     let provider = LangfuseServiceProvider::default().mask(redact);
 
-    in_app(exporting_with(&stub, provider), async |_, langfuse| {
+    in_experiment_app(exporting_with(&stub, provider), async |_, langfuse| {
         langfuse
             .experiment("checkout")
             .metadata("card", CARD)
@@ -603,7 +617,7 @@ async fn expected_output_and_experiment_metadata_are_masked() {
 async fn a_job_dispatched_from_a_task_joins_the_item() {
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         let result = langfuse
             .experiment("capitals")
             .experiment_id("capitals-1")
@@ -648,7 +662,7 @@ async fn a_job_dispatched_from_a_task_joins_the_item() {
 async fn run_returns_after_delivering_the_items() {
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         let result = langfuse
             .experiment("capitals")
             .on_items([ExperimentItem::new("France"), ExperimentItem::new("Japan")])
@@ -697,7 +711,7 @@ async fn a_blank_experiment_id_is_rejected_before_any_task_runs() {
     let stub = Stub::start();
     let calls = AtomicUsize::new(0);
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         let result = langfuse
             .experiment("capitals")
             .experiment_id(" ")
@@ -721,7 +735,7 @@ async fn a_blank_experiment_id_is_rejected_before_any_task_runs() {
 async fn an_explicit_experiment_id_and_run_name_are_used_verbatim() {
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |_, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
         let result = langfuse
             .experiment("capitals")
             .experiment_id("capitals-2026")
@@ -751,7 +765,7 @@ async fn an_explicit_experiment_id_and_run_name_are_used_verbatim() {
 async fn the_run_name_defaults_to_the_name_and_start_time() {
     let stub = Stub::start();
 
-    in_app(exporting_to(&stub), async |app, langfuse| {
+    in_experiment_app(exporting_to(&stub), async |app, langfuse| {
         app.travel_to("2026-03-04T05:06:07.089Z".parse::<Timestamp>().unwrap());
         let result = langfuse
             .experiment("capitals")
@@ -793,4 +807,131 @@ async fn a_keyless_run_outside_the_application_names_itself_without_panicking() 
     assert!(started.ends_with('Z'), "{started}");
     started.parse::<Timestamp>().unwrap();
     assert_eq!(result.items()[0].output(), &json!("Paris"));
+}
+
+#[laravel::test]
+async fn experiment_urls_use_the_project() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let http = answer_projects();
+        let result = langfuse
+            .experiment("capitals")
+            .experiment_id("capitals/2026 run")
+            .on_items([ExperimentItem::new("France")])
+            .task(capital)
+            .run()
+            .await
+            .unwrap();
+
+        let expected = format!(
+            "{}/project/{PROJECT_ID}/experiments/results?baseline=capitals%2F2026%20run",
+            stub.url()
+        );
+        assert_eq!(result.experiment_url(), Some(expected.as_str()));
+        assert_eq!(project_lookups(&http), 1);
+    })
+    .await;
+    assert!(stub.requests().iter().all(|request| request.path == TRACES_PATH));
+}
+
+#[laravel::test]
+async fn the_project_is_looked_up_once_per_service() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let http = answer_projects();
+        for _ in 0..2 {
+            let result = langfuse
+                .experiment("capitals")
+                .on_items([ExperimentItem::new("France")])
+                .task(capital)
+                .run()
+                .await
+                .unwrap();
+            assert!(result.experiment_url().is_some());
+        }
+
+        assert_eq!(project_lookups(&http), 1);
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_failed_project_lookup_gives_a_random_id_and_no_url() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let http = client::fake()
+            .with("*/api/public/projects", 500)
+            .prevent_stray_requests();
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France")])
+            .task(capital)
+            .run()
+            .await
+            .unwrap();
+
+        assert!(
+            is_lowercase_hex(result.experiment_id(), 16),
+            "{}",
+            result.experiment_id()
+        );
+        assert_eq!(result.experiment_url(), None);
+        assert_eq!(result.items()[0].output(), &json!("Paris"));
+        assert!(project_lookups(&http) >= 1);
+    })
+    .await;
+    assert!(stub.requests().iter().all(|request| request.path == TRACES_PATH));
+}
+
+#[laravel::test]
+async fn an_explicit_experiment_id_survives_a_failed_lookup_and_disabled_export() {
+    let stub = Stub::start();
+    let disabled = with_keys().with_env("LANGFUSE_TRACING_ENABLED", "false");
+
+    for (builder, failing) in [(exporting_to(&stub), true), (disabled, false)] {
+        in_app(builder, async |_, langfuse| {
+            if failing {
+                let _projects = client::fake()
+                    .with("*/api/public/projects", 500)
+                    .prevent_stray_requests();
+            }
+            let result = langfuse
+                .experiment("capitals")
+                .experiment_id("capitals-2026")
+                .on_items([ExperimentItem::new("France")])
+                .task(capital)
+                .run()
+                .await
+                .unwrap();
+
+            assert_eq!(result.experiment_id(), "capitals-2026");
+            assert_eq!(result.experiment_url(), None);
+        })
+        .await;
+    }
+}
+
+#[laravel::test]
+async fn the_project_is_not_looked_up_when_nothing_can_be_exported() {
+    in_app(
+        with_keys().with_env("LANGFUSE_TRACING_ENABLED", "false"),
+        async |_, langfuse| {
+            let http = answer_projects();
+            let result = langfuse
+                .experiment("capitals")
+                .on_items([ExperimentItem::new("France")])
+                .task(capital)
+                .run()
+                .await
+                .unwrap();
+
+            assert_eq!(result.items()[0].output(), &json!("Paris"));
+            assert_eq!(result.experiment_url(), None);
+            assert_eq!(project_lookups(&http), 0);
+        },
+    )
+    .await;
 }

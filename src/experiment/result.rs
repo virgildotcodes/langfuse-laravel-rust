@@ -10,6 +10,7 @@ pub struct ExperimentResult {
     pub(super) run_name: String,
     pub(super) description: Option<String>,
     pub(super) experiment_id: String,
+    pub(super) experiment_url: Option<String>,
     pub(super) items: Vec<ItemResult>,
     pub(super) failures: Vec<ItemFailure>,
     pub(super) delivery: FlushReport,
@@ -36,9 +37,10 @@ impl ExperimentResult {
         &self.experiment_id
     }
 
-    /// The link to the run's results in Langfuse, when it's known.
+    /// The link to the page comparing the run's results in Langfuse, or `None` when the items
+    /// couldn't be sent or the project they went to is unknown.
     pub fn experiment_url(&self) -> Option<&str> {
-        None
+        self.experiment_url.as_deref()
     }
 
     /// The items whose task succeeded, in the order they were given.

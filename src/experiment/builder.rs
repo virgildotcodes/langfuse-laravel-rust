@@ -147,6 +147,10 @@ impl<'a> ExperimentBuilder<'a, ExperimentTask<'a>> {
     /// and is listed in [`ExperimentResult::failures`]; the other items carry on. Without keys or
     /// with tracing disabled, the task still runs on every item, and nothing is sent.
     ///
+    /// When the items can be sent, the run links to its results in the project the keys belong
+    /// to, which it asks Langfuse for once per service. If that fails, it logs a warning and
+    /// runs without a link.
+    ///
     /// Dropping the returned future cancels the items in flight, whose observations end with level
     /// `WARNING` and the status message `cancelled`. A task that panics panics the run.
     ///
@@ -154,9 +158,13 @@ impl<'a> ExperimentBuilder<'a, ExperimentTask<'a>> {
     ///
     /// [`Error::InvalidExperiment`] when the experiment id is blank, before any item runs.
     pub async fn run(self) -> Result<ExperimentResult, Error> {
+        let explicit_id = runner::explicit_id(self.experiment_id)?;
+        let project_id = runner::project_id(self.langfuse).await;
+        let id = explicit_id.unwrap_or_else(runner::random_id);
         let experiment = Experiment {
             langfuse: self.langfuse,
-            id: runner::experiment_id(self.experiment_id)?,
+            url: project_id.map(|project_id| runner::experiment_url(self.langfuse, &project_id, &id)),
+            id,
             run_name: self.run_name.unwrap_or_else(|| runner::default_run_name(&self.name)),
             name: self.name,
             description: self.description,

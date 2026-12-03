@@ -8,6 +8,7 @@ pub mod stub;
 
 use langfuse::{Langfuse, LangfuseServiceProvider};
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::client::{self, HttpFake};
 use laravel::testing::prelude::*;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
@@ -62,6 +63,36 @@ pub async fn in_app(builder: ApplicationBuilder, test: impl AsyncFnOnce(&Applica
     let app = builder.create();
     let langfuse = app.resolve::<Langfuse>().await;
     app.scope(async || test(&app, &langfuse).await).await;
+}
+
+/// The id of the project the test keys belong to, as [`answer_projects`] answers.
+pub const PROJECT_ID: &str = "cm1project";
+
+/// Answers every `GET /api/public/projects` in the current application scope with the test
+/// keys' project, checked against the pinned spec, and turns away any other request through
+/// Laravel's HTTP client, so experiments that look their project up never send the stub a REST
+/// request.
+pub fn answer_projects() -> HttpFake {
+    let body = serde_json::json!({"data": [{
+        "id": PROJECT_ID,
+        "name": "Support",
+        "organization": {"id": "cm1org", "name": "Acme"},
+        "metadata": {},
+    }]});
+    openapi::check_response("GET", "/api/public/projects", 200, &body).unwrap_or_else(|problem| panic!("{problem}"));
+    client::fake()
+        .with("*/api/public/projects", body)
+        .prevent_stray_requests()
+}
+
+/// Runs `test` in `builder`'s application, like [`in_app`], with the project lookups of
+/// experiments answered by [`answer_projects`].
+pub async fn in_experiment_app(builder: ApplicationBuilder, test: impl AsyncFnOnce(&Application, &Langfuse)) {
+    in_app(builder, async |app, langfuse| {
+        let _projects = answer_projects();
+        test(app, langfuse).await;
+    })
+    .await;
 }
 
 /// A test application that sends everything to `stub`.
