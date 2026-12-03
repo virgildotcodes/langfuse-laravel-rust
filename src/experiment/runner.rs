@@ -61,8 +61,8 @@ pub(super) fn generated_id(project_id: Option<&str>, dataset_id: Option<&str>, r
     }
 }
 
-/// The id of the project the run's items go to, or `None` when they can't be sent or, with a
-/// warning, when Langfuse can't tell it.
+/// The id of the project the run's items go to, or `None` when they can't be sent, when a fake
+/// has no project or, with a warning, when Langfuse can't tell it.
 pub(super) async fn project_id(langfuse: &Langfuse) -> Option<String> {
     if !langfuse.can_export() {
         return None;
@@ -75,6 +75,7 @@ pub(super) async fn project_id(langfuse: &Langfuse) -> Option<String> {
             tracing::warn!(target: "langfuse", "the experiment can't link to its results, as its project is unknown: {error}");
         })
         .ok()
+        .flatten()
 }
 
 /// The page comparing the run's results in Langfuse.

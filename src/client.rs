@@ -236,7 +236,7 @@ impl Langfuse {
     /// [`prompts`](Self::prompts), it needs both keys and the application's context, such as a
     /// request, command or job.
     pub fn datasets(&self) -> Datasets<'_> {
-        Datasets::new(self.api.as_ref())
+        Datasets::new(self.api.as_ref(), self.fake.as_ref())
     }
 
     /// Reads from the Langfuse API, such as `langfuse.api().projects().get().await?`. Like
@@ -269,10 +269,15 @@ impl Langfuse {
     }
 
     /// The id of the project the keys belong to, asking Langfuse only until it has answered once.
-    pub(crate) async fn project_id(&self) -> Result<String, Error> {
+    /// A fake never asks: it has the project stubbed with
+    /// [`with_project_id`](Self::with_project_id), or none.
+    pub(crate) async fn project_id(&self) -> Result<Option<String>, Error> {
+        if let Some(fake) = &self.fake {
+            return Ok(fake.project_id().map(str::to_owned));
+        }
         match self.project_id.get() {
-            Some(id) => Ok(id.clone()),
-            None => Ok(self.auth_check().await?.id().to_owned()),
+            Some(id) => Ok(Some(id.clone())),
+            None => Ok(Some(self.auth_check().await?.id().to_owned())),
         }
     }
 

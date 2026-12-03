@@ -38,4 +38,4 @@ pub use reads::{
     Experiment, ExperimentRunItem, ObservationV2, ScoreConfig, ScoreConfigCategory, ScoreRecord, ScoreSubject,
 };
 pub use score::{Score, ScoreValue};
-pub use testing::RecordedObservation;
+pub use testing::{RecordedObservation, RecordedScore};

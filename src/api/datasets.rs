@@ -4,20 +4,26 @@ use serde::Serialize;
 use super::{ApiClient, Page, PageQuery, PageRequest, not_found};
 use crate::datasets::{Dataset, DatasetItem, DatasetSnapshot, NewDataset, NewDatasetItem};
 use crate::error::Error;
+use crate::testing::Fake;
 
 /// How many items each request for a page of a snapshot's items asks for.
 const SNAPSHOT_PAGE_LIMIT: u32 = 50;
 
 /// Langfuse's datasets, from `langfuse.datasets()`. It needs both keys and the application's
 /// context, such as a request, command or job, as Laravel's HTTP client does.
+///
+/// In [`Langfuse::fake`](crate::Langfuse::fake), [`get`](Self::get) serves the datasets stubbed
+/// with [`with_dataset`](crate::Langfuse::with_dataset), and every other call fails with
+/// [`Error::ApiDisabled`].
 #[derive(Debug, Clone, Copy)]
 pub struct Datasets<'a> {
     api: Option<&'a ApiClient>,
+    fake: Option<&'a Fake>,
 }
 
 impl<'a> Datasets<'a> {
-    pub(crate) fn new(api: Option<&'a ApiClient>) -> Self {
-        Self { api }
+    pub(crate) fn new(api: Option<&'a ApiClient>, fake: Option<&'a Fake>) -> Self {
+        Self { api, fake }
     }
 
     /// Create a dataset and return it as Langfuse stored it. The request is sent once, never
@@ -41,6 +47,7 @@ impl<'a> Datasets<'a> {
     pub fn get(&self, name: impl Into<String>) -> DatasetRequest<'a> {
         DatasetRequest {
             api: self.api,
+            fake: self.fake,
             name: name.into(),
             version: None,
         }
@@ -138,6 +145,7 @@ struct Deleted {
 #[must_use = "a dataset request does nothing until it's fetched"]
 pub struct DatasetRequest<'a> {
     api: Option<&'a ApiClient>,
+    fake: Option<&'a Fake>,
     name: String,
     version: Option<Timestamp>,
 }
@@ -150,14 +158,18 @@ impl DatasetRequest<'_> {
         self
     }
 
-    /// Fetch the dataset, then every page of its items at the same version.
+    /// Fetch the dataset, then every page of its items at the same version. A
+    /// [fake](crate::Langfuse::fake) serves its stubbed dataset with the requested version.
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] when Langfuse has no such dataset, and otherwise as
+    /// [`Error::NotFound`] when Langfuse, or the fake, has no such dataset, and otherwise as
     /// [`PageRequest::fetch`] for the dataset or any page of its items, failing the whole
     /// snapshot.
     pub async fn fetch(self) -> Result<DatasetSnapshot, Error> {
+        if let Some(fake) = self.fake {
+            return fake.dataset(&self.name, self.version);
+        }
         let api = ApiClient::usable(self.api)?;
         let dataset = api
             .get("/api/public/v2/datasets/{name}")

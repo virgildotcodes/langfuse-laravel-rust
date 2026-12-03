@@ -392,4 +392,71 @@ impl DatasetSnapshot {
     pub fn items(&self) -> &[DatasetItem] {
         &self.items
     }
+
+    /// The latest items of the dataset `name`, for [`Langfuse::with_dataset`](crate::Langfuse::with_dataset)
+    /// to serve in tests, as Langfuse would store `items`. Every item belongs to this dataset,
+    /// whatever dataset it names, and is active unless it says otherwise. Items without an id are
+    /// numbered by position: `item-1`, `item-2`, and so on. The dataset's id is its name unless
+    /// it's given [`with_id`](Self::with_id), its project id is empty, and every timestamp is the
+    /// Unix epoch.
+    ///
+    /// ```
+    /// use langfuse::{DatasetSnapshot, NewDatasetItem};
+    ///
+    /// let capitals = DatasetSnapshot::stub(
+    ///     "capitals",
+    ///     [NewDatasetItem::new("capitals").id("france").input("France").expected_output("Paris")],
+    /// );
+    ///
+    /// assert_eq!(capitals.items()[0].expected_output(), Some(&"Paris".into()));
+    /// ```
+    pub fn stub(name: impl Into<String>, items: impl IntoIterator<Item = NewDatasetItem>) -> Self {
+        let name = name.into();
+        let items = items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| DatasetItem {
+                id: item.id.unwrap_or_else(|| format!("item-{}", index + 1)),
+                status: item.status.unwrap_or(DatasetItemStatus::Active),
+                input: item.input,
+                expected_output: item.expected_output,
+                metadata: item.metadata,
+                source_trace_id: item.source_trace_id,
+                source_observation_id: item.source_observation_id,
+                dataset_id: name.clone(),
+                dataset_name: name.clone(),
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+                version: None,
+                media_references: None,
+            })
+            .collect();
+        let dataset = Dataset {
+            id: name.clone(),
+            name,
+            description: None,
+            metadata: None,
+            input_schema: None,
+            expected_output_schema: None,
+            project_id: String::new(),
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+        };
+
+        Self {
+            dataset,
+            version: None,
+            items,
+        }
+    }
+
+    /// The stubbed dataset with the id `id`, which a stable experiment id is derived from, in
+    /// place of its name.
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.dataset.id = id.into();
+        for item in &mut self.items {
+            item.dataset_id.clone_from(&self.dataset.id);
+        }
+        self
+    }
 }
