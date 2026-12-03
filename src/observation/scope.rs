@@ -5,13 +5,14 @@ use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceId};
 use serde::{Deserialize, Serialize};
 
 use super::attributes::TraceAttributes;
+use crate::experiment::ExperimentContext;
 
 tokio::task_local! {
     static CURRENT: Scope;
 }
 
-/// What new observations inherit while a future runs: the observation they nest under and the
-/// trace attributes propagated to them.
+/// What new observations inherit while a future runs: the observation they nest under, the
+/// trace attributes propagated to them and the experiment item they belong to.
 ///
 /// It lives in a task-local rather than the ambient OTel context, which the host's log lines read
 /// for their trace ids, or the Laravel context, whose clones share their values with the tasks
@@ -20,6 +21,7 @@ tokio::task_local! {
 pub(crate) struct Scope {
     pub(crate) parent: Option<Parent>,
     pub(crate) attributes: Arc<TraceAttributes>,
+    pub(crate) experiment: Option<Arc<ExperimentContext>>,
 }
 
 /// The observation new observations nest under.
@@ -58,8 +60,16 @@ impl Scope {
     /// This scope with `attributes` propagated on top of the ones it already propagates.
     pub(crate) fn propagating(self, attributes: TraceAttributes) -> Self {
         Self {
-            parent: self.parent,
             attributes: Arc::new(Arc::unwrap_or_clone(self.attributes).merge(attributes)),
+            ..self
+        }
+    }
+
+    /// This scope as part of the experiment item `experiment`.
+    pub(crate) fn in_experiment(self, experiment: Arc<ExperimentContext>) -> Self {
+        Self {
+            experiment: Some(experiment),
+            ..self
         }
     }
 }
@@ -88,10 +98,10 @@ pub(crate) fn host_span() -> Option<SpanContext> {
 /// The current observation's place in its trace, to continue the trace elsewhere, such as in a
 /// queued job, with [`ObservationBuilder::continue_from`](crate::ObservationBuilder::continue_from).
 ///
-/// It holds the trace and observation ids, whether the trace is exported and the trace attributes
-/// propagated to the observation. The request-wide ones set with
-/// [`Langfuse::identify`](crate::Langfuse::identify) and its siblings travel with queued jobs by
-/// themselves.
+/// It holds the trace and observation ids, whether the trace is exported, the trace attributes
+/// propagated to the observation and the experiment item it belongs to, if any. The request-wide
+/// ones set with [`Langfuse::identify`](crate::Langfuse::identify) and its siblings travel with
+/// queued jobs by themselves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraceCarrier {
     trace_id: String,
@@ -99,6 +109,8 @@ pub struct TraceCarrier {
     sampled: bool,
     #[serde(default)]
     attributes: TraceAttributes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    experiment: Option<ExperimentContext>,
 }
 
 impl TraceCarrier {
@@ -111,6 +123,7 @@ impl TraceCarrier {
             parent_span_id: parent.span_id.to_string(),
             sampled: parent.sampled,
             attributes: Arc::unwrap_or_clone(scope.attributes),
+            experiment: scope.experiment.map(Arc::unwrap_or_clone),
         })
     }
 
@@ -131,6 +144,7 @@ impl TraceCarrier {
                 sampled: self.sampled,
             }),
             attributes: Arc::new(self.attributes.clone()),
+            experiment: self.experiment.clone().map(Arc::new),
         })
     }
 }

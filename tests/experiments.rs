@@ -1,0 +1,796 @@
+mod support;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use langfuse::{Error, ExperimentItem, ExperimentResult, Langfuse, LangfuseServiceProvider, TraceCarrier};
+use laravel::container::Inject;
+use laravel::queue::{Queueable, job};
+use laravel::time::Timestamp;
+use opentelemetry_proto::tonic::trace::v1::Span;
+use serde_json::{Value, json};
+use support::host::Host;
+use support::stub::Stub;
+use support::{
+    TRACES_PATH, bool_attribute, configure, exported_spans, exporting_to, exporting_with, in_app, string_attribute,
+};
+
+const RUN: &str = "experiment-item-run";
+const TASK: &str = "experiment-item-task";
+const ROOT_OBSERVATION_ID: &str = "langfuse.experiment.item.root_observation_id";
+
+/// The capital of the country an item names, or an error for any other input.
+async fn capital(item: ExperimentItem) -> Result<&'static str, String> {
+    match item.input.as_str() {
+        Some("France") => Ok("Paris"),
+        Some("Japan") => Ok("Tokyo"),
+        _ => Err(format!("no capital is known for {}", item.input)),
+    }
+}
+
+fn attribute<'a>(span: &'a Span, key: &str) -> Option<&'a str> {
+    string_attribute(&span.attributes, key)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The one span called `name` in the trace `trace_id`.
+fn span_in<'a>(spans: &'a [Span], trace_id: &str, name: &str) -> &'a Span {
+    let mut matching = spans
+        .iter()
+        .filter(|span| hex(&span.trace_id) == trace_id && span.name == name);
+    match (matching.next(), matching.next()) {
+        (Some(span), None) => span,
+        _ => panic!("expected one span named {name:?} in the trace {trace_id}, got {spans:?}"),
+    }
+}
+
+/// The one span called `name`.
+fn named<'a>(spans: &'a [Span], name: &str) -> &'a Span {
+    support::named(spans, name)
+}
+
+/// How many attributes of `span` are called `key`.
+fn count(span: &Span, key: &str) -> usize {
+    span.attributes.iter().filter(|attribute| attribute.key == key).count()
+}
+
+/// The status message of a span ended with level `ERROR`.
+fn error_message(span: &Span) -> Option<&str> {
+    assert_eq!(
+        attribute(span, "langfuse.observation.level"),
+        Some("ERROR"),
+        "{}",
+        span.name
+    );
+    attribute(span, "langfuse.observation.status_message")
+}
+
+fn is_lowercase_hex(id: &str, length: usize) -> bool {
+    id.len() == length && id.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// Starts its observation as a child of the observation `carrier` was captured in.
+#[derive(Queueable)]
+struct ContinueItem {
+    #[serde(default)]
+    carrier: Option<TraceCarrier>,
+}
+
+#[job]
+impl ContinueItem {
+    async fn handle(self, langfuse: Inject<Langfuse>) {
+        langfuse
+            .agent("resumed")
+            .continue_from(self.carrier.as_ref())
+            .run_infallible(async |_| ())
+            .await;
+    }
+}
+
+/// Dispatches [`ContinueItem`] with `carrier` on the `sync` connection from inside a `dispatch`
+/// observation.
+async fn continue_item(langfuse: &Langfuse, carrier: Option<TraceCarrier>) {
+    langfuse
+        .span("dispatch")
+        .run(async |_| ContinueItem { carrier }.dispatch().on_connection("sync").await)
+        .await
+        .unwrap();
+}
+
+#[laravel::test]
+async fn each_item_runs_in_its_own_trace_under_a_run_and_task_observation() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France"), ExperimentItem::new("Japan")])
+            .task(capital)
+            .run()
+            .await
+            .unwrap();
+
+        let spans = exported_spans(&stub);
+        assert_eq!(spans.len(), 4);
+        let [france, japan] = result.items() else {
+            panic!("expected two results, got {:?}", result.items());
+        };
+        assert_eq!((france.index(), france.output()), (0, &json!("Paris")));
+        assert_eq!((japan.index(), japan.output()), (1, &json!("Tokyo")));
+        assert_eq!(japan.item().input, json!("Japan"));
+        assert_ne!(france.trace_id(), japan.trace_id());
+        for item in result.items() {
+            let run = span_in(&spans, item.trace_id(), RUN);
+            let task = span_in(&spans, item.trace_id(), TASK);
+            assert!(run.parent_span_id.is_empty());
+            assert_eq!(task.parent_span_id, run.span_id);
+            assert_eq!(hex(&task.span_id), item.task_observation_id());
+            assert_eq!(attribute(run, ROOT_OBSERVATION_ID), Some(item.task_observation_id()));
+            assert_eq!(attribute(task, ROOT_OBSERVATION_ID), Some(item.task_observation_id()));
+            assert_eq!(
+                attribute(run, "langfuse.observation.input"),
+                Some(item.item().input.to_string().as_str())
+            );
+            assert_eq!(
+                attribute(run, "langfuse.observation.output"),
+                Some(item.output().to_string().as_str())
+            );
+            assert_eq!(
+                attribute(task, "langfuse.observation.output"),
+                Some(item.output().to_string().as_str())
+            );
+        }
+        assert!(result.failures().is_empty());
+        assert!(
+            is_lowercase_hex(result.experiment_id(), 16),
+            "{}",
+            result.experiment_id()
+        );
+        assert_eq!(result.experiment_url(), None);
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn experiment_attributes_reach_every_observation_in_an_item() {
+    let stub = Stub::start();
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    let result = app
+        .scope(async || {
+            langfuse
+                .experiment("capitals")
+                .run_name("capitals run 1")
+                .experiment_id("capitals-1")
+                .description("Capital cities")
+                .metadata("model", "gpt-4o")
+                .on_items([ExperimentItem::new("France")
+                    .expected_output("Paris")
+                    .metadata(json!({"region": "europe"}))])
+                .task(|item: ExperimentItem| {
+                    let background = langfuse.clone();
+                    async move {
+                        background
+                            .generation("answer")
+                            .run_infallible(async |answer| {
+                                answer.event("cache miss", ());
+                                let tool = background.clone();
+                                laravel::task::spawn(
+                                    background
+                                        .carry(async move { tool.tool("search").run_infallible(async |_| ()).await }),
+                                )
+                                .await
+                                .unwrap();
+                            })
+                            .await;
+                        capital(item).await
+                    }
+                })
+                .run()
+                .await
+                .unwrap()
+        })
+        .await;
+
+    let spans = exported_spans(&stub);
+    assert_eq!(spans.len(), 5);
+    let [item] = result.items() else {
+        panic!("expected one result, got {:?}", result.items());
+    };
+    let propagated = [
+        ("langfuse.environment", "sdk-experiment"),
+        ("langfuse.experiment.id", "capitals-1"),
+        ("langfuse.experiment.name", "capitals run 1"),
+        ("langfuse.experiment.metadata", r#"{"model":"gpt-4o"}"#),
+        ("langfuse.experiment.item.id", "7a1ca4ef7515f727"),
+        ("langfuse.experiment.item.metadata", r#"{"region":"europe"}"#),
+        (ROOT_OBSERVATION_ID, item.task_observation_id()),
+    ];
+    for span in &spans {
+        assert_eq!(hex(&span.trace_id), item.trace_id(), "{}", span.name);
+        for (key, value) in propagated {
+            assert_eq!(attribute(span, key), Some(value), "{key} on {}", span.name);
+        }
+    }
+    for name in [RUN, TASK] {
+        let span = named(&spans, name);
+        assert_eq!(
+            attribute(span, "langfuse.experiment.description"),
+            Some("Capital cities")
+        );
+        assert_eq!(
+            attribute(span, "langfuse.experiment.item.expected_output"),
+            Some("Paris")
+        );
+        assert_eq!(attribute(span, "langfuse.observation.metadata.region"), Some("europe"));
+        assert_eq!(attribute(span, "langfuse.observation.metadata.model"), Some("gpt-4o"));
+        assert_eq!(
+            attribute(span, "langfuse.observation.metadata.experiment_name"),
+            Some("capitals")
+        );
+        assert_eq!(
+            attribute(span, "langfuse.observation.metadata.experiment_run_name"),
+            Some("capitals run 1")
+        );
+    }
+    for name in ["answer", "cache miss", "search"] {
+        let span = named(&spans, name);
+        assert_eq!(attribute(span, "langfuse.experiment.description"), None, "{name}");
+        assert_eq!(
+            attribute(span, "langfuse.experiment.item.expected_output"),
+            None,
+            "{name}"
+        );
+        assert_eq!(
+            attribute(span, "langfuse.observation.metadata.experiment_name"),
+            None,
+            "{name}"
+        );
+    }
+    let (task, answer) = (named(&spans, TASK), named(&spans, "answer"));
+    assert_eq!(answer.parent_span_id, task.span_id);
+    assert_eq!(named(&spans, "cache miss").parent_span_id, answer.span_id);
+    assert_eq!(named(&spans, "search").parent_span_id, answer.span_id);
+}
+
+#[laravel::test]
+async fn experiment_observations_carry_one_sdk_experiment_environment() {
+    let stub = Stub::start();
+    let builder = exporting_to(&stub).with_envs([
+        ("LANGFUSE_TRACING_ENVIRONMENT", "staging"),
+        ("LANGFUSE_RELEASE", "v1.2.3"),
+    ]);
+
+    in_app(builder, async |_, langfuse| {
+        langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France")])
+            .task(|item| async move {
+                langfuse.generation("answer").run_infallible(async |_| ()).await;
+                capital(item).await
+            })
+            .run()
+            .await
+            .unwrap();
+        langfuse.span("outside").run_infallible(async |_| ()).await;
+        langfuse.flush().await;
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    assert_eq!(spans.len(), 4);
+    for span in &spans {
+        let expected = if span.name == "outside" {
+            "staging"
+        } else {
+            "sdk-experiment"
+        };
+        assert_eq!(count(span, "langfuse.environment"), 1, "{}", span.name);
+        assert_eq!(attribute(span, "langfuse.environment"), Some(expected), "{}", span.name);
+        assert_eq!(count(span, "langfuse.release"), 1, "{}", span.name);
+        assert_eq!(attribute(span, "langfuse.release"), Some("v1.2.3"), "{}", span.name);
+    }
+    for request in stub.requests().iter().filter(|request| request.path == TRACES_PATH) {
+        for resource_spans in request.export().resource_spans {
+            let resource = resource_spans.resource.expect("every export describes its resource");
+            assert_eq!(
+                string_attribute(&resource.attributes, "langfuse.environment"),
+                Some("staging")
+            );
+            assert_eq!(
+                string_attribute(&resource.attributes, "langfuse.release"),
+                Some("v1.2.3")
+            );
+        }
+    }
+}
+
+#[laravel::test]
+async fn items_leave_the_host_trace_and_record_its_id() {
+    let host = Host::start();
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        host.in_request(
+            langfuse
+                .experiment("capitals")
+                .on_items([ExperimentItem::new("France")])
+                .task(capital)
+                .run(),
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+
+    let host_trace_id = host.span("request").span_context.trace_id().to_string();
+    let spans = exported_spans(&stub);
+    let (run, task) = (named(&spans, RUN), named(&spans, TASK));
+    assert_ne!(hex(&run.trace_id), host_trace_id);
+    assert!(run.parent_span_id.is_empty());
+    assert_eq!(
+        bool_attribute(&run.attributes, "langfuse.internal.is_app_root"),
+        Some(true)
+    );
+    for span in [run, task] {
+        assert_eq!(
+            attribute(span, "langfuse.trace.metadata.laravel_trace_id"),
+            Some(host_trace_id.as_str()),
+            "{}",
+            span.name
+        );
+    }
+}
+
+#[laravel::test]
+async fn items_ignore_an_enclosing_observation() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        langfuse
+            .agent("operator")
+            .run(async |_| {
+                langfuse
+                    .experiment("capitals")
+                    .on_items([ExperimentItem::new("France")])
+                    .task(capital)
+                    .run()
+                    .await
+            })
+            .await
+            .unwrap();
+        langfuse.flush().await;
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    let (operator, run) = (named(&spans, "operator"), named(&spans, RUN));
+    assert_ne!(run.trace_id, operator.trace_id);
+    assert!(run.parent_span_id.is_empty());
+    assert_eq!(attribute(run, "langfuse.trace.metadata.laravel_trace_id"), None);
+}
+
+#[laravel::test]
+async fn items_do_not_inherit_request_identity() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        langfuse.identify("operator");
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France")])
+            .task(|_| async move {
+                let carrier = langfuse
+                    .generation("answer")
+                    .run_infallible(async |answer| {
+                        answer.event("cache miss", ());
+                        langfuse.carrier()
+                    })
+                    .await;
+                Ok::<_, Error>(carrier)
+            })
+            .run()
+            .await
+            .unwrap();
+        let carrier = serde_json::from_value(result.items()[0].output().clone()).unwrap();
+        continue_item(langfuse, carrier).await;
+        langfuse.flush().await;
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    assert_eq!(attribute(named(&spans, "dispatch"), "user.id"), Some("operator"));
+    for name in [RUN, TASK, "answer", "cache miss", "resumed"] {
+        assert_eq!(attribute(named(&spans, name), "user.id"), None, "{name}");
+    }
+}
+
+#[laravel::test]
+async fn items_are_exported_whatever_the_sample_rate() {
+    let stub = Stub::start();
+
+    in_app(
+        exporting_to(&stub).with_env("LANGFUSE_SAMPLE_RATE", "0"),
+        async |_, langfuse| {
+            langfuse.span("outside").run_infallible(async |_| ()).await;
+            langfuse
+                .experiment("capitals")
+                .on_items([ExperimentItem::new("France")])
+                .task(|item| async move {
+                    langfuse.generation("answer").run_infallible(async |_| ()).await;
+                    capital(item).await
+                })
+                .run()
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+
+    let mut names: Vec<String> = exported_spans(&stub).into_iter().map(|span| span.name).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["answer", RUN, TASK]);
+}
+
+#[laravel::test]
+async fn a_failed_task_is_reported_and_other_items_continue() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([
+                ExperimentItem::new("Atlantis").id("atlantis"),
+                ExperimentItem::new("France"),
+            ])
+            .task(capital)
+            .run()
+            .await
+            .unwrap();
+
+        let [france] = result.items() else {
+            panic!("expected one result, got {:?}", result.items());
+        };
+        assert_eq!((france.index(), france.output()), (1, &json!("Paris")));
+        let [atlantis] = result.failures() else {
+            panic!("expected one failure, got {:?}", result.failures());
+        };
+        assert_eq!(atlantis.index(), 0);
+        assert_eq!(atlantis.item_id(), "atlantis");
+        assert_eq!(atlantis.message(), r#"no capital is known for "Atlantis""#);
+
+        let spans = exported_spans(&stub);
+        for name in [RUN, TASK] {
+            let span = span_in(&spans, atlantis.trace_id(), name);
+            assert_eq!(error_message(span), Some(atlantis.message()), "{name}");
+        }
+        assert_eq!(
+            attribute(span_in(&spans, france.trace_id(), RUN), "langfuse.observation.level"),
+            None
+        );
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn items_without_input_fail() {
+    let stub = Stub::start();
+    let calls = AtomicUsize::new(0);
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new(Value::Null).id("empty")])
+            .task(|item| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                capital(item)
+            })
+            .run()
+            .await
+            .unwrap();
+
+        assert!(result.items().is_empty());
+        let [empty] = result.failures() else {
+            panic!("expected one failure, got {:?}", result.failures());
+        };
+        assert_eq!(empty.item_id(), "empty");
+        assert_eq!(empty.message(), "the experiment item has no input");
+        let spans = exported_spans(&stub);
+        let [run] = &spans[..] else {
+            panic!("expected only the run observation, got {spans:?}");
+        };
+        assert_eq!(hex(&run.trace_id), empty.trace_id());
+        assert_eq!(error_message(run), Some("the experiment item has no input"));
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[laravel::test]
+async fn local_item_ids_hash_their_input() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([
+                ExperimentItem::new("France"),
+                ExperimentItem::new(json!({"country": "France"})),
+                ExperimentItem::new("France").id("fr"),
+            ])
+            .task(|_| async { Ok::<_, Error>("Paris") })
+            .run()
+            .await
+            .unwrap();
+
+        let spans = exported_spans(&stub);
+        let ids: Vec<(&str, Option<&str>)> = result
+            .items()
+            .iter()
+            .map(|item| {
+                let run = span_in(&spans, item.trace_id(), RUN);
+                (item.item_id(), attribute(run, "langfuse.experiment.item.id"))
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("7a1ca4ef7515f727", Some("7a1ca4ef7515f727")),
+                ("c49827a28217f616", Some("c49827a28217f616")),
+                ("fr", Some("fr")),
+            ]
+        );
+    })
+    .await;
+}
+
+/// A card number the mask redacts, spaced so it can't appear in a hex id.
+const CARD: &str = "4111 1111 1111 1111";
+
+/// `value` with every string that mentions [`CARD`] replaced.
+fn redact(value: Value) -> Value {
+    match value {
+        Value::String(text) if text.contains(CARD) => json!("<card>"),
+        Value::Array(values) => values.into_iter().map(redact).collect(),
+        Value::Object(fields) => fields.into_iter().map(|(key, value)| (key, redact(value))).collect(),
+        value => value,
+    }
+}
+
+#[laravel::test]
+async fn expected_output_and_experiment_metadata_are_masked() {
+    let stub = Stub::start();
+    let provider = LangfuseServiceProvider::default().mask(redact);
+
+    in_app(exporting_with(&stub, provider), async |_, langfuse| {
+        langfuse
+            .experiment("checkout")
+            .metadata("card", CARD)
+            .on_items([ExperimentItem::new("charge")
+                .expected_output(CARD)
+                .metadata(json!({"card": CARD}))])
+            .task(|_| async { Ok::<_, Error>("charged") })
+            .run()
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    for name in [RUN, TASK] {
+        let span = named(&spans, name);
+        assert_eq!(
+            attribute(span, "langfuse.experiment.item.expected_output"),
+            Some("<card>")
+        );
+        assert_eq!(
+            attribute(span, "langfuse.experiment.metadata"),
+            Some(r#"{"card":"<card>"}"#)
+        );
+        assert_eq!(
+            attribute(span, "langfuse.experiment.item.metadata"),
+            Some(r#"{"card":"<card>"}"#)
+        );
+        let attributes = format!("{:?}", span.attributes);
+        assert!(!attributes.contains(CARD), "{name} leaks the card: {attributes}");
+    }
+}
+
+#[laravel::test]
+async fn a_job_dispatched_from_a_task_joins_the_item() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .experiment_id("capitals-1")
+            .on_items([ExperimentItem::new("France")])
+            .task(|_| async move { Ok::<_, Error>(langfuse.carrier()) })
+            .run()
+            .await
+            .unwrap();
+        let payload = serde_json::to_string(result.items()[0].output()).unwrap();
+        let carrier: Option<TraceCarrier> = serde_json::from_str(&payload).unwrap();
+        continue_item(langfuse, carrier).await;
+        langfuse.flush().await;
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    let (task, resumed) = (named(&spans, TASK), named(&spans, "resumed"));
+    assert_eq!(resumed.trace_id, task.trace_id);
+    assert_eq!(resumed.parent_span_id, task.span_id);
+    assert_eq!(attribute(resumed, "langfuse.environment"), Some("sdk-experiment"));
+    assert_eq!(attribute(resumed, "langfuse.experiment.id"), Some("capitals-1"));
+    assert_eq!(
+        attribute(resumed, "langfuse.experiment.item.id"),
+        Some("7a1ca4ef7515f727")
+    );
+    assert_eq!(
+        attribute(resumed, ROOT_OBSERVATION_ID),
+        Some(hex(&task.span_id).as_str())
+    );
+    assert_eq!(attribute(named(&spans, "dispatch"), "langfuse.experiment.id"), None);
+
+    let from_before_experiments = json!({
+        "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "parent_span_id": "00f067aa0ba902b7",
+        "sampled": true,
+        "attributes": {"user_id": "user-1"},
+    });
+    serde_json::from_value::<TraceCarrier>(from_before_experiments).unwrap();
+}
+
+#[laravel::test]
+async fn run_returns_after_delivering_the_items() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France"), ExperimentItem::new("Japan")])
+            .task(capital)
+            .run()
+            .await
+            .unwrap();
+
+        let delivered: Vec<Span> = stub
+            .requests()
+            .iter()
+            .filter(|request| request.path == TRACES_PATH)
+            .flat_map(|request| request.export().resource_spans)
+            .flat_map(|resource| resource.scope_spans)
+            .flat_map(|scope| scope.spans)
+            .collect();
+        assert_eq!(delivered.len(), 4);
+        assert_eq!(result.delivery().observations.sent, 4);
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn without_keys_the_experiment_runs_locally() {
+    let stub = Stub::start();
+    let builder = configure().with_env("LANGFUSE_BASE_URL", stub.url());
+
+    in_app(builder, async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France")])
+            .task(capital)
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(result.items()[0].output(), &json!("Paris"));
+        assert_eq!(result.delivery().observations.sent, 0);
+    })
+    .await;
+    assert!(stub.requests().is_empty());
+}
+
+#[laravel::test]
+async fn a_blank_experiment_id_is_rejected_before_any_task_runs() {
+    let stub = Stub::start();
+    let calls = AtomicUsize::new(0);
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .experiment_id(" ")
+            .on_items([ExperimentItem::new("France")])
+            .task(|item| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                capital(item)
+            })
+            .run()
+            .await;
+
+        assert!(matches!(result, Err(Error::InvalidExperiment(_))), "{result:?}");
+        langfuse.flush().await;
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(stub.requests().is_empty());
+}
+
+#[laravel::test]
+async fn an_explicit_experiment_id_and_run_name_are_used_verbatim() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .experiment_id("capitals-2026")
+            .run_name("nightly")
+            .on_items([ExperimentItem::new("France")])
+            .task(capital)
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(result.name(), "capitals");
+        assert_eq!(result.experiment_id(), "capitals-2026");
+        assert_eq!(result.run_name(), "nightly");
+        assert_eq!(result.description(), None);
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    for name in [RUN, TASK] {
+        let span = named(&spans, name);
+        assert_eq!(attribute(span, "langfuse.experiment.id"), Some("capitals-2026"));
+        assert_eq!(attribute(span, "langfuse.experiment.name"), Some("nightly"));
+    }
+}
+
+#[laravel::test]
+async fn the_run_name_defaults_to_the_name_and_start_time() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |app, langfuse| {
+        app.travel_to("2026-03-04T05:06:07.089Z".parse::<Timestamp>().unwrap());
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France")])
+            .task(capital)
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(result.run_name(), "capitals - 2026-03-04T05:06:07.089Z");
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    assert_eq!(
+        attribute(named(&spans, RUN), "langfuse.experiment.name"),
+        Some("capitals - 2026-03-04T05:06:07.089Z")
+    );
+}
+
+#[laravel::test]
+async fn a_keyless_run_outside_the_application_names_itself_without_panicking() {
+    let app = configure().create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    let result: ExperimentResult = tokio::spawn(async move {
+        langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France")])
+            .task(capital)
+            .run()
+            .await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let started = result.run_name().strip_prefix("capitals - ").unwrap();
+    assert!(started.ends_with('Z'), "{started}");
+    started.parse::<Timestamp>().unwrap();
+    assert_eq!(result.items()[0].output(), &json!("Paris"));
+}

@@ -42,6 +42,11 @@ pub enum Error {
         name: String,
     },
 
+    /// An experiment's settings can't work, such as a blank experiment id, so none of its items
+    /// ran.
+    #[error("the experiment can't run: {0}")]
+    InvalidExperiment(String),
+
     /// A request to the Langfuse API failed, such as when Langfuse couldn't be reached, rejected
     /// the keys or sent a response that isn't understood.
     #[error("the request to the Langfuse API failed: {0}")]

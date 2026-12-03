@@ -29,6 +29,9 @@ use transport::Transport;
 /// The OTel default queue size, raised when needed so a whole batch always fits.
 const QUEUE_SIZE: usize = 2048;
 
+/// The attribute Langfuse reads an observation's environment from.
+const ENVIRONMENT: &str = "langfuse.environment";
+
 /// How long shutting down waits for observations and scores to be sent, together.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -98,8 +101,18 @@ impl Ingestion {
         &self.mask
     }
 
+    /// Exports `span` with the environment and release, unless it has an environment of its own,
+    /// such as an experiment's, which Langfuse reads instead.
     pub(crate) fn export(&self, mut span: SpanData) {
-        span.attributes.extend(self.deployment.iter().cloned());
+        let has_environment = span
+            .attributes
+            .iter()
+            .any(|attribute| attribute.key.as_str() == ENVIRONMENT);
+        let deployment = self
+            .deployment
+            .iter()
+            .filter(|attribute| !(has_environment && attribute.key.as_str() == ENVIRONMENT));
+        span.attributes.extend(deployment.cloned());
         match &self.sink {
             Sink::Langfuse(workers) => workers.export(span),
             Sink::Recording(recording) => recording.observation(span),
@@ -273,7 +286,7 @@ fn deployment(config: &LangfuseConfig) -> impl Iterator<Item = KeyValue> {
         .clone()
         .map(|release| KeyValue::new("langfuse.release", release));
 
-    [KeyValue::new("langfuse.environment", config.environment.clone())]
+    [KeyValue::new(ENVIRONMENT, config.environment.clone())]
         .into_iter()
         .chain(release)
 }

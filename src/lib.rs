@@ -5,6 +5,7 @@ mod client;
 mod config;
 mod datasets;
 mod error;
+mod experiment;
 mod ingestion;
 mod mask;
 mod observation;
@@ -21,6 +22,7 @@ pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
 pub use datasets::{Dataset, DatasetItem, DatasetItemStatus, DatasetSnapshot, NewDataset, NewDatasetItem};
 pub use error::Error;
+pub use experiment::{ExperimentBuilder, ExperimentItem, ExperimentResult, ExperimentTask, ItemFailure, ItemResult};
 pub use ingestion::{Delivery, FlushReport};
 pub use observation::{
     Generation, Kind, Observation, ObservationBuilder, ObservationHandle, TraceAttributes, TraceCarrier,

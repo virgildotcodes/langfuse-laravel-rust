@@ -98,11 +98,16 @@ pub fn bool_attribute(attributes: &[KeyValue], key: &str) -> Option<bool> {
         })
 }
 
-/// Every span the stub has received, after waiting for the first export.
+/// The path observations are exported to.
+pub const TRACES_PATH: &str = "/api/public/otel/v1/traces";
+
+/// Every span the stub has received, after waiting for the first export of observations. Other
+/// requests, such as scores, are left out.
 pub fn exported_spans(stub: &stub::Stub) -> Vec<Span> {
-    stub.wait_for(1);
+    stub.wait_for_path(TRACES_PATH, 1);
     stub.requests()
         .iter()
+        .filter(|request| request.path == TRACES_PATH)
         .flat_map(|request| request.export().resource_spans)
         .flat_map(|resource| resource.scope_spans)
         .flat_map(|scope| scope.spans)

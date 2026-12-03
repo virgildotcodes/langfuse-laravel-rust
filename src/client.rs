@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::api::{Api, ApiClient, Datasets, Project, Prompts};
 use crate::config::{LangfuseConfig, TraceLink};
 use crate::error::Error;
+use crate::experiment::ExperimentBuilder;
 use crate::ingestion::{FlushReport, Ingestion};
 use crate::mask::Mask;
 use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Scope, TraceAttributes, TraceCarrier};
@@ -122,6 +123,14 @@ impl Langfuse {
     /// An observation of judging another observation's output.
     pub fn evaluator(&self, name: impl Into<Cow<'static, str>>) -> ObservationBuilder<'_> {
         ObservationBuilder::new(self, Kind::Evaluator, name.into())
+    }
+
+    /// An experiment that runs a task on each of its items and records every run in Langfuse,
+    /// such as
+    /// `langfuse.experiment("capitals").on_items(items).task(answer).run().await?`. See
+    /// [`ExperimentBuilder::run`] for how the items are recorded.
+    pub fn experiment(&self, name: impl Into<String>) -> ExperimentBuilder<'_> {
+        ExperimentBuilder::new(self, name.into())
     }
 
     /// Records that something happened at one instant, nested under the current observation.

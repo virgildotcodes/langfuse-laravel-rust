@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt::Display;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -11,6 +12,7 @@ use super::kind::{Generation, Kind};
 use super::scope::{Scope, TraceCarrier};
 use super::state::{Details, Ending, Observation, model_parameters, payload};
 use crate::client::Langfuse;
+use crate::experiment::{ExperimentContext, ItemRecord};
 use crate::prompts::Prompt;
 
 /// An observation about to start, created with `langfuse.span(name)` or another observation type.
@@ -114,6 +116,22 @@ impl<'a, T> ObservationBuilder<'a, T> {
     /// [`ObservationHandle::child`].
     pub fn start(self) -> ObservationHandle<T> {
         ObservationHandle::new(self.open("dropped without end"))
+    }
+
+    /// This observation as the run observation of an experiment item: the top of a new trace,
+    /// whatever observation or host span the current task runs inside, always exported and part
+    /// of `experiment` with everything nested under it.
+    pub(crate) fn experiment_item_run(mut self, experiment: Arc<ExperimentContext>) -> Self {
+        self.details.detached = true;
+        self.details.sample_rate = 1.0;
+        self.details.experiment = Some(experiment);
+        self.under(Scope::default())
+    }
+
+    /// Records `item`, as an experiment item's run and task observations do.
+    pub(crate) fn experiment_item(mut self, item: Arc<ItemRecord>) -> Self {
+        self.details.item = Some(item);
+        self
     }
 
     /// This observation, started in `parent`'s scope rather than the current task's.

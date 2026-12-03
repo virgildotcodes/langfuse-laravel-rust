@@ -5,10 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use langfuse::{Delivery, Error, Langfuse, LangfuseServiceProvider, Score, ScoreValue, TraceCarrier};
 use laravel::time::Timestamp;
 use opentelemetry::trace::{SpanId, TraceId};
-use opentelemetry_proto::tonic::trace::v1::Span;
 use serde_json::{Map, Value, json};
 use support::stub::{Request, Response, Stub};
-use support::{exporting_to, exporting_with, openapi};
+use support::{TRACES_PATH, exported_spans, exporting_to, exporting_with, openapi};
 
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 const OBSERVATION_ID: &str = "00f067aa0ba902b7";
@@ -50,16 +49,6 @@ fn described(score: &Map<String, Value>) -> Value {
 
 fn names(scores: &[Map<String, Value>]) -> Vec<&str> {
     scores.iter().map(|score| score["name"].as_str().unwrap()).collect()
-}
-
-fn exported_spans(stub: &Stub) -> Vec<Span> {
-    stub.requests()
-        .iter()
-        .filter(|request| request.path == "/api/public/otel/v1/traces")
-        .flat_map(|request| request.export().resource_spans)
-        .flat_map(|resource| resource.scope_spans)
-        .flat_map(|scope| scope.spans)
-        .collect()
 }
 
 #[laravel::test]
@@ -523,7 +512,7 @@ async fn sampled_out_trace_scores_are_dropped_but_session_scores_are_sent() {
     nothing_sampled.flush().await;
     half_sampled.flush().await;
 
-    assert!(exported_spans(&unsampled).is_empty());
+    assert!(unsampled.requests().iter().all(|request| request.path != TRACES_PATH));
     assert_eq!(names(&sent_scores(&unsampled)), ["satisfaction"]);
     assert_eq!(names(&sent_scores(&halved)), ["kept"]);
 }

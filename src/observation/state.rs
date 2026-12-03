@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use super::attributes::{TraceAttributes, metadata_attributes, request_wide};
 use super::kind::{Generation, Kind};
 use super::scope::{Parent, Scope, host_span};
+use crate::experiment::{ExperimentContext, ItemRecord};
 use crate::ingestion::Ingestion;
 use crate::mask::Mask;
 use crate::prompts::Prompt;
@@ -60,6 +61,10 @@ pub(crate) struct Details {
     /// The share of traces exported, which decides whether its trace is exported when it's
     /// top-level. Nested observations follow their trace's decision.
     pub(crate) sample_rate: f64,
+    /// The experiment item it belongs to, which it starts and passes on, or otherwise inherits.
+    pub(crate) experiment: Option<Arc<ExperimentContext>>,
+    /// What it records about its experiment item as the item's run or task observation.
+    pub(crate) item: Option<Arc<ItemRecord>>,
 }
 
 impl Details {
@@ -73,6 +78,8 @@ impl Details {
             trace: TraceAttributes::default(),
             detached: false,
             sample_rate: 1.0,
+            experiment: None,
+            item: None,
         }
     }
 
@@ -204,6 +211,13 @@ impl<T> Observation<T> {
         self.update(|state| state.details.add_trace_attributes(attributes));
     }
 
+    /// Records this observation as part of `experiment`, in place of the item it started in, such
+    /// as once the item's task observation is known. Observations already nested under it keep
+    /// the item they started in.
+    pub(crate) fn set_experiment(&self, experiment: Arc<ExperimentContext>) {
+        self.update(|state| state.details.experiment = Some(experiment));
+    }
+
     /// The hex id of the trace this observation belongs to.
     pub fn trace_id(&self) -> String {
         self.ids().trace_id.to_string()
@@ -296,7 +310,11 @@ impl State {
     /// span or when detached, starts a new trace. Either way it decides whether the trace is
     /// exported, whatever the host decided for its own spans. The observations nested under it
     /// inherit the trace name and host trace id it defaults to, below the propagated attributes.
+    ///
+    /// An observation in an experiment item doesn't carry the request-wide trace attributes, as
+    /// the item belongs to the experiment rather than the request that runs it.
     fn new(parent: Scope, mut details: Details) -> (Self, Scope) {
+        details.experiment = details.experiment.take().or(parent.experiment);
         let generator = RandomIdGenerator::default();
         let (trace_id, parent_span_id, defaults) = match parent.parent {
             Some(parent) => (parent.trace_id, Some(parent.span_id), TraceAttributes::new()),
@@ -322,9 +340,13 @@ impl State {
             span_id: generator.new_span_id(),
             sampled,
         };
+        let request_wide = match details.experiment {
+            Some(_) => TraceAttributes::new(),
+            None => request_wide(),
+        };
         let inherited = defaults
             .clone()
-            .merge(request_wide())
+            .merge(request_wide)
             .merge(TraceAttributes::clone(&parent.attributes));
         details.trace = inherited.merge(details.trace);
         let attributes = match parent.parent {
@@ -343,6 +365,7 @@ impl State {
         let scope = Scope {
             parent: Some(ids),
             attributes,
+            experiment: state.details.experiment.clone(),
         };
         (state, scope)
     }
@@ -371,6 +394,12 @@ impl State {
         let (ending, status) = ending.attributes_and_status();
         attributes.extend(ending);
         attributes.extend(details.trace.into_key_values(mask));
+        if let Some(experiment) = details.experiment {
+            attributes.extend(Arc::unwrap_or_clone(experiment).into_key_values(mask));
+        }
+        if let Some(item) = details.item {
+            attributes.extend(item.key_values(mask));
+        }
         attributes.extend(metadata_attributes(
             "langfuse.observation.metadata",
             details.metadata,
