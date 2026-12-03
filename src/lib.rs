@@ -17,8 +17,8 @@ mod testing;
 
 pub use api::{
     Api, CursorPage, DatasetItemsRequest, DatasetRequest, Datasets, ExperimentItemsQuery, Experiments,
-    ExperimentsQuery, Observations, ObservationsQuery, Page, PageRequest, Project, Projects, PromptRequest,
-    PromptSelection, Prompts, ScoreConfigs, ScoreSubjectFilter, Scores, ScoresQuery,
+    ExperimentsQuery, Metrics, MetricsQuery, Observations, ObservationsQuery, Page, PageRequest, Project, Projects,
+    PromptRequest, PromptSelection, Prompts, ScoreConfigs, ScoreSubjectFilter, Scores, ScoresQuery,
 };
 pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};

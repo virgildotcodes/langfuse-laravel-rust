@@ -1,6 +1,7 @@
 mod client;
 mod datasets;
 mod experiments;
+mod metrics;
 mod observations;
 mod page;
 mod projects;
@@ -12,6 +13,7 @@ use laravel::http::client::Error as HttpError;
 pub(crate) use client::ApiClient;
 pub use datasets::{DatasetItemsRequest, DatasetRequest, Datasets};
 pub use experiments::{ExperimentItemsQuery, Experiments, ExperimentsQuery};
+pub use metrics::{Metrics, MetricsQuery};
 pub use observations::{Observations, ObservationsQuery};
 use page::PageQuery;
 pub use page::{CursorPage, Page, PageRequest};
@@ -56,6 +58,11 @@ impl<'a> Api<'a> {
     /// The project's score configs, which set a score's data type and its range or categories.
     pub fn score_configs(&self) -> ScoreConfigs<'a> {
         ScoreConfigs::new(self.client)
+    }
+
+    /// The project's metrics, aggregated by Langfuse.
+    pub fn metrics(&self) -> Metrics<'a> {
+        Metrics::new(self.client)
     }
 }
 

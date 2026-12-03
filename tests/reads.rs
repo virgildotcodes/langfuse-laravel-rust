@@ -1,8 +1,8 @@
 mod support;
 
 use langfuse::{
-    Error, ExperimentItemsQuery, ExperimentsQuery, Kind, ObservationV2, ObservationsQuery, ScoreRecord, ScoreSubject,
-    ScoreSubjectFilter, ScoresQuery,
+    Error, ExperimentItemsQuery, ExperimentsQuery, Kind, MetricsQuery, ObservationV2, ObservationsQuery, ScoreRecord,
+    ScoreSubject, ScoreSubjectFilter, ScoresQuery,
 };
 use laravel::http::client::{self, HttpFake, Request};
 use laravel::time::Timestamp;
@@ -15,6 +15,7 @@ const EXPERIMENT_ITEMS: &str = "https://cloud.langfuse.com/api/public/experiment
 const OBSERVATIONS: &str = "https://cloud.langfuse.com/api/public/v2/observations";
 const SCORES: &str = "https://cloud.langfuse.com/api/public/v3/scores";
 const SCORE_CONFIGS: &str = "https://cloud.langfuse.com/api/public/score-configs";
+const METRICS: &str = "https://cloud.langfuse.com/api/public/v2/metrics";
 
 /// The `Authorization` header for the test keys `pk-lf-test` and `sk-lf-test`.
 const BASIC_AUTH: &str = "Basic cGstbGYtdGVzdDpzay1sZi10ZXN0";
@@ -915,6 +916,142 @@ async fn score_configs_are_listed_by_page_and_fetched_by_id() {
             matches!(&missing, Error::NotFound { resource: "score config", name } if name == "missing"),
             "{missing:?}"
         );
+    })
+    .await;
+}
+
+/// A `GET /api/public/v2/metrics` answer, checked against the pinned spec.
+fn metric_rows(rows: Value) -> Value {
+    let body = json!({"data": rows});
+    openapi::check_response("GET", "/api/public/v2/metrics", 200, &body).unwrap_or_else(|problem| panic!("{problem}"));
+    body
+}
+
+/// The JSON query sent in the only request's one `query` parameter.
+fn sent_metrics_query(http: &HttpFake) -> Value {
+    let [(url, pairs)] = checked_requests(http).try_into().expect("one request");
+    assert_eq!(url, METRICS);
+    let [(name, query)] = pairs.try_into().expect("one query parameter");
+    assert_eq!(name, "query");
+    serde_json::from_str(&query).unwrap()
+}
+
+#[laravel::test]
+async fn metrics_queries_are_sent_as_one_json_parameter() {
+    in_app(with_keys(), async |_app, langfuse| {
+        let http = client::fake()
+            .with(&format!("{METRICS}*"), metric_rows(json!([])))
+            .prevent_stray_requests();
+        let filters = json!([{"column": "environment", "operator": "=", "value": "production", "type": "string"}]);
+        let query = MetricsQuery::new("observations", at("2026-01-01T00:00:00Z"), at("2026-02-01T00:00:00Z"))
+            .metric("totalCost", "sum")
+            .metric("latency", "p95")
+            .dimension("providedModelName")
+            .dimension("environment")
+            .filters(filters.clone())
+            .time_dimension("day")
+            .order_by("sum_totalCost", "desc")
+            .bins(20)
+            .row_limit(100);
+
+        langfuse.api().metrics().query(query).await.unwrap();
+
+        assert_eq!(
+            sent_metrics_query(&http),
+            json!({
+                "view": "observations",
+                "metrics": [
+                    {"measure": "totalCost", "aggregation": "sum"},
+                    {"measure": "latency", "aggregation": "p95"},
+                ],
+                "dimensions": [{"field": "providedModelName"}, {"field": "environment"}],
+                "filters": filters,
+                "timeDimension": {"granularity": "day"},
+                "fromTimestamp": "2026-01-01T00:00:00Z",
+                "toTimestamp": "2026-02-01T00:00:00Z",
+                "orderBy": [{"field": "sum_totalCost", "direction": "desc"}],
+                "config": {"bins": 20, "row_limit": 100},
+            })
+        );
+
+        let http = client::fake()
+            .with(&format!("{METRICS}*"), metric_rows(json!([])))
+            .prevent_stray_requests();
+        let minimal = MetricsQuery::new("scores-numeric", at("2026-01-01T00:00:00Z"), at("2026-02-01T00:00:00Z"))
+            .metric("count", "count");
+
+        langfuse.api().metrics().query(minimal).await.unwrap();
+
+        assert_eq!(
+            sent_metrics_query(&http),
+            json!({
+                "view": "scores-numeric",
+                "metrics": [{"measure": "count", "aggregation": "count"}],
+                "fromTimestamp": "2026-01-01T00:00:00Z",
+                "toTimestamp": "2026-02-01T00:00:00Z",
+            }),
+            "unset parts are left to the server's defaults"
+        );
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn metric_rows_keep_their_requested_columns() {
+    in_app(with_keys(), async |_app, langfuse| {
+        let rows = json!([
+            {
+                "providedModelName": "gpt-5",
+                "time_dimension": "2026-01-21T00:00:00.000Z",
+                "sum_totalCost": 1.25,
+                "count_count": "42",
+                "histogram_latency": [[0.0, 100.0, 3], [100.0, 200.0, 5]],
+            },
+            {
+                "providedModelName": null,
+                "time_dimension": "2026-01-22T00:00:00.000Z",
+                "sum_totalCost": 0,
+                "count_count": "0",
+                "histogram_latency": [],
+            },
+        ]);
+        let _http = client::fake()
+            .with(&format!("{METRICS}*"), metric_rows(rows.clone()))
+            .prevent_stray_requests();
+        let query = MetricsQuery::new("observations", at("2026-01-21T00:00:00Z"), at("2026-01-23T00:00:00Z"))
+            .metric("totalCost", "sum")
+            .metric("count", "count")
+            .metric("latency", "histogram")
+            .dimension("providedModelName")
+            .time_dimension("day");
+
+        let returned = langfuse.api().metrics().query(query).await.unwrap();
+
+        assert_eq!(Value::Array(returned.into_iter().map(Value::Object).collect()), rows);
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_rejected_metrics_query_is_an_error() {
+    in_app(with_keys(), async |_app, langfuse| {
+        let rejection = json!({"message": "Invalid request data", "error": "bins must be at most 100"});
+        openapi::check_response("GET", "/api/public/v2/metrics", 400, &rejection)
+            .unwrap_or_else(|problem| panic!("{problem}"));
+        let http = client::fake()
+            .with(&format!("{METRICS}*"), client::response().status(400).json(rejection))
+            .prevent_stray_requests();
+        let query = MetricsQuery::new("observations", at("2026-01-01T00:00:00Z"), at("2026-02-01T00:00:00Z"))
+            .metric("latency", "histogram")
+            .bins(500);
+
+        let error = langfuse.api().metrics().query(query).await.unwrap_err();
+
+        assert!(
+            matches!(&error, Error::Api(error) if error.response().is_some_and(|response| response.status() == 400)),
+            "{error:?}"
+        );
+        assert_eq!(checked_requests(&http).len(), 1, "a rejected query isn't retried");
     })
     .await;
 }
