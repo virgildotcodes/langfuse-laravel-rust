@@ -1,4 +1,10 @@
-use serde::Deserialize;
+use std::marker::PhantomData;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use super::ApiClient;
+use crate::error::Error;
 
 /// One page of a list from the Langfuse API, such as
 /// [`Datasets::list`](crate::Datasets::list)'s datasets, with how many pages there are.
@@ -79,5 +85,59 @@ impl<T> CursorPage<T> {
     /// The cursor for the next page, or `None` on the last page.
     pub fn cursor(&self) -> Option<&str> {
         self.meta.cursor.as_deref()
+    }
+}
+
+/// A request for a page of a list from the Langfuse API, such as
+/// [`Datasets::list`](crate::Datasets::list)'s datasets, sent with [`fetch`](Self::fetch).
+#[derive(Debug, Clone)]
+#[must_use = "a page request does nothing until it's fetched"]
+pub struct PageRequest<'a, T> {
+    api: Option<&'a ApiClient>,
+    path: &'static str,
+    query: PageQuery,
+    entries: PhantomData<fn() -> T>,
+}
+
+/// The page and limit of a request for a page.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(super) struct PageQuery {
+    pub(super) page: Option<u32>,
+    pub(super) limit: Option<u32>,
+}
+
+impl<'a, T: DeserializeOwned> PageRequest<'a, T> {
+    pub(super) fn new(api: Option<&'a ApiClient>, path: &'static str) -> Self {
+        Self {
+            api,
+            path,
+            query: PageQuery::default(),
+            entries: PhantomData,
+        }
+    }
+
+    /// Fetch this page, starting at 1.
+    pub fn page(mut self, page: u32) -> Self {
+        self.query.page = Some(page);
+        self
+    }
+
+    /// Fetch pages of at most this many entries.
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.query.limit = Some(limit);
+        self
+    }
+
+    /// Fetch the page.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ApiDisabled`] without both keys or in [`Langfuse::fake`](crate::Langfuse::fake),
+    /// [`Error::OutsideApplication`] outside the application, and [`Error::Api`] when Langfuse
+    /// can't be reached or fails, after up to 3 attempts within `LANGFUSE_TIMEOUT`.
+    pub async fn fetch(self) -> Result<Page<T>, Error> {
+        let api = ApiClient::usable(self.api)?;
+
+        Ok(api.get(self.path).query(&self.query).await?.json()?)
     }
 }

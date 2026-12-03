@@ -1,6 +1,9 @@
 mod support;
 
-use langfuse::{ExperimentItemsQuery, ExperimentsQuery, Kind, ObservationV2, ObservationsQuery};
+use langfuse::{
+    Error, ExperimentItemsQuery, ExperimentsQuery, Kind, ObservationV2, ObservationsQuery, ScoreRecord, ScoreSubject,
+    ScoreSubjectFilter, ScoresQuery,
+};
 use laravel::http::client::{self, HttpFake, Request};
 use laravel::time::Timestamp;
 use reqwest::Url;
@@ -10,6 +13,8 @@ use support::{in_app, openapi, with_keys};
 const EXPERIMENTS: &str = "https://cloud.langfuse.com/api/public/experiments";
 const EXPERIMENT_ITEMS: &str = "https://cloud.langfuse.com/api/public/experiment-items";
 const OBSERVATIONS: &str = "https://cloud.langfuse.com/api/public/v2/observations";
+const SCORES: &str = "https://cloud.langfuse.com/api/public/v3/scores";
+const SCORE_CONFIGS: &str = "https://cloud.langfuse.com/api/public/score-configs";
 
 /// The `Authorization` header for the test keys `pk-lf-test` and `sk-lf-test`.
 const BASIC_AUTH: &str = "Basic cGstbGYtdGVzdDpzay1sZi10ZXN0";
@@ -557,6 +562,359 @@ async fn root_observations_are_selected_with_is_root_observation() {
             (Some("support"), Some(3))
         );
         assert_eq!(observation.latency(), Some(1.25));
+    })
+    .await;
+}
+
+/// A score with the core fields Langfuse always sends, with `fields` merged over it.
+fn score(id: &str, data_type: &str, value: Value, fields: Value) -> Value {
+    let mut score = json!({
+        "id": id,
+        "projectId": "cm1project",
+        "name": "exact",
+        "dataType": data_type,
+        "value": value,
+        "source": "API",
+        "timestamp": "2026-01-21T14:35:43.000Z",
+        "environment": "sdk-experiment",
+        "createdAt": "2026-01-21T14:35:44.000Z",
+        "updatedAt": "2026-01-21T14:35:45.000Z",
+    });
+    score
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    score
+}
+
+/// A `GET /api/public/v3/scores` answer, checked against the pinned spec.
+fn scores_page(data: Value) -> Value {
+    let body = json!({"data": data, "meta": {"limit": 50}});
+    openapi::check_response("GET", "/api/public/v3/scores", 200, &body).unwrap_or_else(|problem| panic!("{problem}"));
+    body
+}
+
+/// Reads one page of scores for `query`, answered with `body`, and returns its scores with the
+/// request that was sent.
+async fn read_scores(
+    langfuse: &langfuse::Langfuse,
+    query: ScoresQuery,
+    body: Value,
+) -> (Vec<ScoreRecord>, (String, Vec<(String, String)>)) {
+    let http = client::fake()
+        .with(&format!("{SCORES}*"), body)
+        .prevent_stray_requests();
+
+    let page = langfuse.api().scores().get_many(query).await.unwrap();
+
+    let [request] = checked_requests(&http).try_into().expect("one request");
+    (page.into_data(), request)
+}
+
+#[laravel::test]
+async fn scores_are_read_by_experiment_and_id() {
+    in_app(with_keys(), async |_app, langfuse| {
+        let query = ScoresQuery::new()
+            .limit(10)
+            .cursor("c1")
+            .fields("subject")
+            .id("score-1")
+            .id("score-2")
+            .name("exact")
+            .source("API")
+            .source("EVAL")
+            .data_type("NUMERIC")
+            .environment("production")
+            .environment("sdk-experiment")
+            .config_id("cfg-1")
+            .value_min(0.5)
+            .value_max(1.0)
+            .from_timestamp(at("2026-01-21T00:00:00Z"))
+            .to_timestamp(at("2026-01-22T00:00:00Z"))
+            .subject(ScoreSubjectFilter::Experiment("exp-1".into()));
+        let body = scores_page(json!([score(
+            "score-1",
+            "NUMERIC",
+            json!(0.9),
+            json!({"subject": {"kind": "experiment", "id": "exp-1"}})
+        )]));
+
+        let (scores, request) = read_scores(langfuse, query, body).await;
+
+        assert_eq!(
+            request,
+            sent(
+                SCORES,
+                &[
+                    ("limit", "10"),
+                    ("cursor", "c1"),
+                    ("fields", "subject"),
+                    ("id", "score-1,score-2"),
+                    ("name", "exact"),
+                    ("source", "API,EVAL"),
+                    ("dataType", "NUMERIC"),
+                    ("environment", "production,sdk-experiment"),
+                    ("configId", "cfg-1"),
+                    ("valueMin", "0.5"),
+                    ("valueMax", "1.0"),
+                    ("fromTimestamp", "2026-01-21T00:00:00Z"),
+                    ("toTimestamp", "2026-01-22T00:00:00Z"),
+                    ("experimentId", "exp-1"),
+                ]
+            )
+        );
+        let [score] = scores.as_slice() else {
+            panic!("one score: {scores:?}")
+        };
+        assert_eq!(
+            (score.id(), score.name(), score.project_id()),
+            ("score-1", "exact", "cm1project")
+        );
+        assert_eq!((score.source(), score.environment()), ("API", "sdk-experiment"));
+        assert_eq!(
+            (score.timestamp(), score.created_at(), score.updated_at()),
+            (
+                at("2026-01-21T14:35:43Z"),
+                at("2026-01-21T14:35:44Z"),
+                at("2026-01-21T14:35:45Z")
+            )
+        );
+        assert_eq!(score.subject(), Some(&ScoreSubject::Experiment { id: "exp-1".into() }));
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn observation_score_reads_send_their_trace() {
+    in_app(with_keys(), async |_app, langfuse| {
+        let query = ScoresQuery::new()
+            .data_type("BOOLEAN")
+            .value("true")
+            .value("false")
+            .queue_id("queue-1")
+            .author_user_id("user-1")
+            .fields("annotation")
+            .subject(ScoreSubjectFilter::Observation {
+                trace_id: "trace-1".into(),
+                observation_id: "obs-1".into(),
+            });
+        let body = scores_page(json!([score(
+            "score-1",
+            "BOOLEAN",
+            json!(true),
+            json!({"queueId": "queue-1", "authorUserId": "user-1"})
+        )]));
+
+        let (scores, request) = read_scores(langfuse, query, body).await;
+
+        assert_eq!(
+            request,
+            sent(
+                SCORES,
+                &[
+                    ("fields", "annotation"),
+                    ("dataType", "BOOLEAN"),
+                    ("queueId", "queue-1"),
+                    ("authorUserId", "user-1"),
+                    ("value", "true,false"),
+                    ("traceId", "trace-1"),
+                    ("observationId", "obs-1"),
+                ]
+            )
+        );
+        assert_eq!(
+            (scores[0].queue_id(), scores[0].author_user_id()),
+            (Some("queue-1"), Some("user-1"))
+        );
+        assert_eq!(scores[0].subject(), None, "the subject wasn't asked for");
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn score_values_decode_by_data_type() {
+    in_app(with_keys(), async |_app, langfuse| {
+        let details = json!({"comment": "Matches exactly", "configId": "cfg-1", "metadata": {"evaluator": "exact"}});
+        let body = scores_page(json!([
+            score("numeric", "NUMERIC", json!(0.9), details),
+            score("boolean", "BOOLEAN", json!(true), json!({})),
+            score("categorical", "CATEGORICAL", json!("resolved"), json!({})),
+            score("text", "TEXT", json!("Clear and friendly."), json!({})),
+            score("correction", "CORRECTION", json!("Refunds take 5 days."), json!({})),
+        ]));
+
+        let (scores, _request) = read_scores(langfuse, ScoresQuery::new().fields("details"), body).await;
+
+        let decoded: Vec<(&str, &str, &Value)> = scores
+            .iter()
+            .map(|score| (score.id(), score.data_type(), score.value()))
+            .collect();
+        assert_eq!(
+            decoded,
+            [
+                ("numeric", "NUMERIC", &json!(0.9)),
+                ("boolean", "BOOLEAN", &json!(true)),
+                ("categorical", "CATEGORICAL", &json!("resolved")),
+                ("text", "TEXT", &json!("Clear and friendly.")),
+                ("correction", "CORRECTION", &json!("Refunds take 5 days.")),
+            ]
+        );
+        assert_eq!(scores[0].value().as_f64(), Some(0.9));
+        assert_eq!(
+            scores[1].value().as_bool(),
+            Some(true),
+            "booleans read back as JSON booleans"
+        );
+        assert_eq!(scores[2].value().as_str(), Some("resolved"));
+        assert_eq!(
+            (scores[0].comment(), scores[0].config_id(), scores[0].metadata()),
+            (
+                Some("Matches exactly"),
+                Some("cfg-1"),
+                Some(&json!({"evaluator": "exact"}))
+            )
+        );
+        assert_eq!(
+            (scores[1].comment(), scores[1].config_id(), scores[1].metadata()),
+            (None, None, None)
+        );
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn score_subjects_decode_by_kind() {
+    in_app(with_keys(), async |_app, langfuse| {
+        let subject = |id: &str, subject: Value| score(id, "NUMERIC", json!(1), json!({"subject": subject}));
+        let mut body = scores_page(json!([
+            subject("trace", json!({"kind": "trace", "id": "trace-1"})),
+            subject(
+                "observation",
+                json!({"kind": "observation", "id": "obs-1", "traceId": "trace-1"})
+            ),
+            subject("session", json!({"kind": "session", "id": "session-1"})),
+            subject("experiment", json!({"kind": "experiment", "id": "exp-1"})),
+        ]));
+        // A kind Langfuse may add later, which the pinned spec can't describe, so it's added after
+        // the page is checked.
+        body["data"]
+            .as_array_mut()
+            .unwrap()
+            .push(subject("future", json!({"kind": "dataset", "id": "dataset-1"})));
+
+        let (scores, _request) = read_scores(langfuse, ScoresQuery::new().fields("subject"), body).await;
+
+        let subjects: Vec<Option<&ScoreSubject>> = scores.iter().map(ScoreRecord::subject).collect();
+        assert_eq!(
+            subjects,
+            [
+                Some(&ScoreSubject::Trace { id: "trace-1".into() }),
+                Some(&ScoreSubject::Observation {
+                    id: "obs-1".into(),
+                    trace_id: Some("trace-1".into())
+                }),
+                Some(&ScoreSubject::Session { id: "session-1".into() }),
+                Some(&ScoreSubject::Experiment { id: "exp-1".into() }),
+                Some(&ScoreSubject::Unknown),
+            ]
+        );
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn score_configs_are_listed_by_page_and_fetched_by_id() {
+    in_app(with_keys(), async |_app, langfuse| {
+        let config = json!({
+            "id": "cfg-1",
+            "name": "resolution",
+            "dataType": "CATEGORICAL",
+            "isArchived": false,
+            "minValue": null,
+            "maxValue": null,
+            "categories": [{"value": 0, "label": "unresolved"}, {"value": 1, "label": "resolved"}],
+            "description": "Whether the answer resolved the question",
+            "projectId": "cm1project",
+            "createdAt": "2026-01-02T03:04:05.000Z",
+            "updatedAt": "2026-01-03T03:04:05.000Z",
+        });
+        let accuracy = json!({
+            "id": "cfg-2",
+            "name": "accuracy",
+            "dataType": "NUMERIC",
+            "isArchived": true,
+            "minValue": 0,
+            "maxValue": 1,
+            "projectId": "cm1project",
+            "createdAt": "2026-01-02T03:04:05.000Z",
+            "updatedAt": "2026-01-02T03:04:05.000Z",
+        });
+        let page = json!({
+            "data": [config.clone(), accuracy],
+            "meta": {"page": 2, "limit": 2, "totalItems": 4, "totalPages": 2},
+        });
+        openapi::check_response("GET", "/api/public/score-configs", 200, &page)
+            .unwrap_or_else(|problem| panic!("{problem}"));
+        openapi::check_response("GET", "/api/public/score-configs/{configId}", 200, &config)
+            .unwrap_or_else(|problem| panic!("{problem}"));
+        let http = client::fake()
+            .with(&format!("{SCORE_CONFIGS}/cfg-1"), config)
+            .with(&format!("{SCORE_CONFIGS}/missing"), 404)
+            .with(&format!("{SCORE_CONFIGS}*"), page)
+            .prevent_stray_requests();
+
+        let listed = langfuse
+            .api()
+            .score_configs()
+            .list()
+            .page(2)
+            .limit(2)
+            .fetch()
+            .await
+            .unwrap();
+        let fetched = langfuse.api().score_configs().get("cfg-1").await.unwrap();
+        let missing = langfuse.api().score_configs().get("missing").await.unwrap_err();
+
+        assert_eq!(
+            checked_requests(&http),
+            [
+                sent(SCORE_CONFIGS, &[("page", "2"), ("limit", "2")]),
+                sent(&format!("{SCORE_CONFIGS}/cfg-1"), &[]),
+                sent(&format!("{SCORE_CONFIGS}/missing"), &[]),
+            ]
+        );
+        assert_eq!((listed.page(), listed.total_items(), listed.total_pages()), (2, 4, 2));
+        let [resolution, accuracy] = listed.data() else {
+            panic!("two configs: {listed:?}")
+        };
+        assert_eq!(resolution, &fetched);
+        assert_eq!(
+            (fetched.id(), fetched.name(), fetched.data_type(), fetched.is_archived()),
+            ("cfg-1", "resolution", "CATEGORICAL", false)
+        );
+        let categories: Vec<(f64, &str)> = fetched
+            .categories()
+            .iter()
+            .map(|category| (category.value(), category.label()))
+            .collect();
+        assert_eq!(categories, [(0.0, "unresolved"), (1.0, "resolved")]);
+        assert_eq!(fetched.description(), Some("Whether the answer resolved the question"));
+        assert_eq!((fetched.min_value(), fetched.max_value()), (None, None));
+        assert_eq!(fetched.project_id(), "cm1project");
+        assert_eq!(
+            (fetched.created_at(), fetched.updated_at()),
+            (at("2026-01-02T03:04:05Z"), at("2026-01-03T03:04:05Z"))
+        );
+        assert_eq!(
+            (accuracy.min_value(), accuracy.max_value(), accuracy.is_archived()),
+            (Some(0.0), Some(1.0), true)
+        );
+        assert!(accuracy.categories().is_empty());
+        assert_eq!(accuracy.description(), None);
+        assert!(
+            matches!(&missing, Error::NotFound { resource: "score config", name } if name == "missing"),
+            "{missing:?}"
+        );
     })
     .await;
 }

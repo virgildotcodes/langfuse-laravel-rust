@@ -1,8 +1,7 @@
-use laravel::http::client;
 use laravel::time::Timestamp;
 use serde::Serialize;
 
-use super::{ApiClient, Page};
+use super::{ApiClient, Page, PageQuery, PageRequest, not_found};
 use crate::datasets::{Dataset, DatasetItem, DatasetSnapshot, NewDataset, NewDatasetItem};
 use crate::error::Error;
 
@@ -75,7 +74,7 @@ impl<'a> Datasets<'a> {
     /// # Errors
     ///
     /// [`Error::NotFound`] when Langfuse has no such item, and otherwise as
-    /// [`DatasetPageRequest::fetch`].
+    /// [`PageRequest::fetch`].
     pub async fn item(&self, id: &str) -> Result<DatasetItem, Error> {
         let api = ApiClient::usable(self.api)?;
         let response = api
@@ -120,56 +119,9 @@ impl<'a> Datasets<'a> {
     }
 
     /// A request for a page of the project's datasets, the first one at Langfuse's default limit
-    /// unless it asks for another [`page`](DatasetPageRequest::page) or
-    /// [`limit`](DatasetPageRequest::limit).
-    pub fn list(&self) -> DatasetPageRequest<'a> {
-        DatasetPageRequest {
-            api: self.api,
-            query: PageQuery::default(),
-        }
-    }
-}
-
-/// A request for a page of datasets, sent with [`fetch`](Self::fetch).
-#[derive(Debug, Clone)]
-#[must_use = "a dataset page request does nothing until it's fetched"]
-pub struct DatasetPageRequest<'a> {
-    api: Option<&'a ApiClient>,
-    query: PageQuery,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-struct PageQuery {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    page: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    limit: Option<u32>,
-}
-
-impl DatasetPageRequest<'_> {
-    /// Fetch this page, starting at 1.
-    pub fn page(mut self, page: u32) -> Self {
-        self.query.page = Some(page);
-        self
-    }
-
-    /// Fetch pages of at most this many datasets.
-    pub fn limit(mut self, limit: u32) -> Self {
-        self.query.limit = Some(limit);
-        self
-    }
-
-    /// Fetch the page.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::ApiDisabled`] without both keys or in [`Langfuse::fake`](crate::Langfuse::fake),
-    /// [`Error::OutsideApplication`] outside the application, and [`Error::Api`] when Langfuse
-    /// can't be reached or fails, after up to 3 attempts within `LANGFUSE_TIMEOUT`.
-    pub async fn fetch(self) -> Result<Page<Dataset>, Error> {
-        let api = ApiClient::usable(self.api)?;
-
-        Ok(api.get("/api/public/v2/datasets").query(&self.query).await?.json()?)
+    /// unless it asks for another [`page`](PageRequest::page) or [`limit`](PageRequest::limit).
+    pub fn list(&self) -> PageRequest<'a, Dataset> {
+        PageRequest::new(self.api, "/api/public/v2/datasets")
     }
 }
 
@@ -203,7 +155,7 @@ impl DatasetRequest<'_> {
     /// # Errors
     ///
     /// [`Error::NotFound`] when Langfuse has no such dataset, and otherwise as
-    /// [`DatasetPageRequest::fetch`] for the dataset or any page of its items, failing the whole
+    /// [`PageRequest::fetch`] for the dataset or any page of its items, failing the whole
     /// snapshot.
     pub async fn fetch(self) -> Result<DatasetSnapshot, Error> {
         let api = ApiClient::usable(self.api)?;
@@ -286,7 +238,7 @@ impl DatasetItemsRequest<'_> {
     /// # Errors
     ///
     /// [`Error::NotFound`] when Langfuse has no such dataset, and otherwise as
-    /// [`DatasetPageRequest::fetch`].
+    /// [`PageRequest::fetch`].
     pub async fn fetch(self) -> Result<Page<DatasetItem>, Error> {
         let api = ApiClient::usable(self.api)?;
         let response = api
@@ -300,17 +252,5 @@ impl DatasetItemsRequest<'_> {
             .map_err(|error| not_found(error, "dataset", &self.dataset_name))?;
 
         Ok(response.json()?)
-    }
-}
-
-/// `error` as [`Error::NotFound`] when Langfuse answered `404`.
-fn not_found(error: client::Error, resource: &'static str, name: &str) -> Error {
-    if error.response().is_some_and(|response| response.status() == 404) {
-        Error::NotFound {
-            resource,
-            name: name.to_owned(),
-        }
-    } else {
-        error.into()
     }
 }

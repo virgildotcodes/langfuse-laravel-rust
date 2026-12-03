@@ -476,3 +476,240 @@ impl ObservationV2 {
         self.release.as_deref()
     }
 }
+
+/// A score as Langfuse recorded it, read with [`Scores::get_many`](crate::Scores::get_many). The
+/// core fields are always read; the others are `None` unless the query reads their
+/// [field group](crate::ScoresQuery::fields), and also when the score has no value for them.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoreRecord {
+    id: String,
+    project_id: String,
+    name: String,
+    data_type: String,
+    value: Value,
+    source: String,
+    timestamp: Timestamp,
+    environment: String,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    comment: Option<String>,
+    config_id: Option<String>,
+    metadata: Option<Value>,
+    author_user_id: Option<String>,
+    queue_id: Option<String>,
+    subject: Option<ScoreSubject>,
+}
+
+impl ScoreRecord {
+    /// The score's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The id of the project the score belongs to.
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    /// The score's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The score's data type: `NUMERIC`, `BOOLEAN`, `CATEGORICAL`, `TEXT` or `CORRECTION`.
+    pub fn data_type(&self) -> &str {
+        &self.data_type
+    }
+
+    /// The score's value as its data type has it: a number for `NUMERIC`, read with
+    /// [`as_f64`](Value::as_f64); a JSON boolean for `BOOLEAN`, read with
+    /// [`as_bool`](Value::as_bool); and a string for the others, read with
+    /// [`as_str`](Value::as_str).
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Where the score came from: `API`, `ANNOTATION` or `EVAL`.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// When the score was given.
+    pub fn timestamp(&self) -> Timestamp {
+        self.timestamp
+    }
+
+    /// The score's environment.
+    pub fn environment(&self) -> &str {
+        &self.environment
+    }
+
+    /// When Langfuse stored the score.
+    pub fn created_at(&self) -> Timestamp {
+        self.created_at
+    }
+
+    /// When Langfuse last changed the score.
+    pub fn updated_at(&self) -> Timestamp {
+        self.updated_at
+    }
+
+    /// The score's comment, read with the `details` field group.
+    pub fn comment(&self) -> Option<&str> {
+        self.comment.as_deref()
+    }
+
+    /// The id of the score config the score was made with, read with the `details` field group.
+    pub fn config_id(&self) -> Option<&str> {
+        self.config_id.as_deref()
+    }
+
+    /// The score's metadata, read with the `details` field group.
+    pub fn metadata(&self) -> Option<&Value> {
+        self.metadata.as_ref()
+    }
+
+    /// The id of the user who gave the score, read with the `annotation` field group.
+    pub fn author_user_id(&self) -> Option<&str> {
+        self.author_user_id.as_deref()
+    }
+
+    /// The id of the annotation queue the score belongs to, read with the `annotation` field
+    /// group.
+    pub fn queue_id(&self) -> Option<&str> {
+        self.queue_id.as_deref()
+    }
+
+    /// What the score evaluates, read with the `subject` field group.
+    pub fn subject(&self) -> Option<&ScoreSubject> {
+        self.subject.as_ref()
+    }
+}
+
+/// What a [`ScoreRecord`] evaluates.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ScoreSubject {
+    /// A trace.
+    Trace {
+        /// The trace's id.
+        id: String,
+    },
+    /// An observation.
+    Observation {
+        /// The observation's id.
+        id: String,
+        /// The id of the observation's trace, when Langfuse has it.
+        #[serde(rename = "traceId")]
+        trace_id: Option<String>,
+    },
+    /// A session.
+    Session {
+        /// The session's id.
+        id: String,
+    },
+    /// An experiment, or dataset run.
+    Experiment {
+        /// The experiment's id.
+        id: String,
+    },
+    /// A kind of subject this version of the crate doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A score config as Langfuse stores it, read with
+/// [`ScoreConfigs`](crate::ScoreConfigs): the data type of the scores made with it, and their
+/// range or categories.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoreConfig {
+    id: String,
+    name: String,
+    data_type: String,
+    is_archived: bool,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+    categories: Option<Vec<ScoreConfigCategory>>,
+    description: Option<String>,
+    project_id: String,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+}
+
+impl ScoreConfig {
+    /// The score config's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The score config's name, which its scores share.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The data type of the scores made with it: `NUMERIC`, `BOOLEAN`, `CATEGORICAL` or `TEXT`.
+    pub fn data_type(&self) -> &str {
+        &self.data_type
+    }
+
+    /// Whether the score config is archived.
+    pub fn is_archived(&self) -> bool {
+        self.is_archived
+    }
+
+    /// The lowest value of a numeric score, or `None` for no limit.
+    pub fn min_value(&self) -> Option<f64> {
+        self.min_value
+    }
+
+    /// The highest value of a numeric score, or `None` for no limit.
+    pub fn max_value(&self) -> Option<f64> {
+        self.max_value
+    }
+
+    /// The categories of a categorical or boolean score, or none for other data types.
+    pub fn categories(&self) -> &[ScoreConfigCategory] {
+        self.categories.as_deref().unwrap_or_default()
+    }
+
+    /// The score config's description.
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    /// The id of the project the score config belongs to.
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    /// When the score config was created.
+    pub fn created_at(&self) -> Timestamp {
+        self.created_at
+    }
+
+    /// When the score config was last changed.
+    pub fn updated_at(&self) -> Timestamp {
+        self.updated_at
+    }
+}
+
+/// One of a [`ScoreConfig`]'s categories.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ScoreConfigCategory {
+    value: f64,
+    label: String,
+}
+
+impl ScoreConfigCategory {
+    /// The category's value.
+    pub fn value(&self) -> f64 {
+        self.value
+    }
+
+    /// The category's label, which a categorical score's value is.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}

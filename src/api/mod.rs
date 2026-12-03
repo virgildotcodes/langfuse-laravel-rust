@@ -5,14 +5,21 @@ mod observations;
 mod page;
 mod projects;
 mod prompts;
+mod scores;
+
+use laravel::http::client::Error as HttpError;
 
 pub(crate) use client::ApiClient;
-pub use datasets::{DatasetItemsRequest, DatasetPageRequest, DatasetRequest, Datasets};
+pub use datasets::{DatasetItemsRequest, DatasetRequest, Datasets};
 pub use experiments::{ExperimentItemsQuery, Experiments, ExperimentsQuery};
 pub use observations::{Observations, ObservationsQuery};
-pub use page::{CursorPage, Page};
+use page::PageQuery;
+pub use page::{CursorPage, Page, PageRequest};
 pub use projects::{Project, Projects};
 pub use prompts::{PromptRequest, PromptSelection, Prompts};
+pub use scores::{ScoreConfigs, ScoreSubjectFilter, Scores, ScoresQuery};
+
+use crate::error::Error;
 
 /// Reads from the Langfuse API, from `langfuse.api()`, such as
 /// `langfuse.api().projects().get().await?`.
@@ -40,6 +47,16 @@ impl<'a> Api<'a> {
     pub fn observations(&self) -> Observations<'a> {
         Observations::new(self.client)
     }
+
+    /// The project's scores.
+    pub fn scores(&self) -> Scores<'a> {
+        Scores::new(self.client)
+    }
+
+    /// The project's score configs, which set a score's data type and its range or categories.
+    pub fn score_configs(&self) -> ScoreConfigs<'a> {
+        ScoreConfigs::new(self.client)
+    }
 }
 
 /// Adds `value` to the comma-separated list in `list`, as Langfuse takes several values of one
@@ -52,5 +69,17 @@ fn add_to_list(list: &mut Option<String>, value: impl Into<String>) {
             list.push_str(&value);
         }
         None => *list = Some(value),
+    }
+}
+
+/// `error` as [`Error::NotFound`] when Langfuse answered `404`.
+fn not_found(error: HttpError, resource: &'static str, name: &str) -> Error {
+    if error.response().is_some_and(|response| response.status() == 404) {
+        Error::NotFound {
+            resource,
+            name: name.to_owned(),
+        }
+    } else {
+        error.into()
     }
 }
