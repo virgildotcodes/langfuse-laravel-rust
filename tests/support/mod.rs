@@ -1,6 +1,7 @@
 // Each test binary uses a different part of the support code.
 #![allow(dead_code)]
 
+pub mod datasets;
 pub mod host;
 pub mod logs;
 pub mod openapi;
@@ -142,6 +143,37 @@ pub fn exported_spans(stub: &stub::Stub) -> Vec<Span> {
         .flat_map(|request| request.export().resource_spans)
         .flat_map(|resource| resource.scope_spans)
         .flat_map(|scope| scope.spans)
+        .collect()
+}
+
+/// The path scores are sent to.
+pub const SCORES_PATH: &str = "/api/public/scores";
+
+/// Every request the stub has received with scores, without waiting.
+pub fn score_requests(stub: &stub::Stub) -> Vec<stub::Request> {
+    stub.requests()
+        .into_iter()
+        .filter(|request| request.path == SCORES_PATH)
+        .collect()
+}
+
+/// Every score the stub has received, in the order it received them, each request checked against
+/// the pinned OpenAPI spec.
+pub fn sent_scores(stub: &stub::Stub) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    score_requests(stub)
+        .iter()
+        .inspect(|request| {
+            openapi::check_request(&request.method, &request.path, &request.body)
+                .unwrap_or_else(|problem| panic!("{problem}"));
+        })
+        .flat_map(|request| match request.json() {
+            serde_json::Value::Array(scores) => scores,
+            body => panic!("expected an array of scores, got {body}"),
+        })
+        .map(|score| match score {
+            serde_json::Value::Object(score) => score,
+            score => panic!("expected a score object, got {score}"),
+        })
         .collect()
 }
 

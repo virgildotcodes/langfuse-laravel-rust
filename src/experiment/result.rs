@@ -2,6 +2,7 @@ use serde_json::Value;
 
 use super::ExperimentItem;
 use crate::ingestion::FlushReport;
+use crate::score::Score;
 
 /// What an experiment run produced, returned by [`ExperimentBuilder::run`](crate::ExperimentBuilder::run).
 #[derive(Debug, Clone)]
@@ -13,6 +14,8 @@ pub struct ExperimentResult {
     pub(super) experiment_url: Option<String>,
     pub(super) items: Vec<ItemResult>,
     pub(super) failures: Vec<ItemFailure>,
+    pub(super) run_scores: Vec<Score>,
+    pub(super) evaluator_failures: Vec<EvaluatorFailure>,
     pub(super) delivery: FlushReport,
 }
 
@@ -54,6 +57,18 @@ impl ExperimentResult {
         &self.failures
     }
 
+    /// The scores the run evaluators gave the run, each sent as a score of the dataset run whose id
+    /// is the [experiment id](Self::experiment_id).
+    pub fn run_scores(&self) -> &[Score] {
+        &self.run_scores
+    }
+
+    /// The evaluators that failed and the scores they gave that Langfuse wouldn't accept, which
+    /// weren't sent: the items' in the order the items were given, then the run evaluators'.
+    pub fn evaluator_failures(&self) -> &[EvaluatorFailure] {
+        &self.evaluator_failures
+    }
+
     /// What happened to the observations and scores sent to Langfuse, flushed before the run
     /// returned. It counts everything the service sent since its last report, including
     /// observations recorded alongside the experiment.
@@ -71,6 +86,7 @@ pub struct ItemResult {
     pub(super) output: Value,
     pub(super) trace_id: String,
     pub(super) task_observation_id: String,
+    pub(super) scores: Vec<Score>,
 }
 
 impl ItemResult {
@@ -103,6 +119,11 @@ impl ItemResult {
     pub fn task_observation_id(&self) -> &str {
         &self.task_observation_id
     }
+
+    /// The scores the item evaluators gave, each sent as a score of the task observation.
+    pub fn scores(&self) -> &[Score] {
+        &self.scores
+    }
 }
 
 /// An item that failed, such as when its task returned an error or it has no input.
@@ -131,6 +152,31 @@ impl ItemFailure {
     }
 
     /// Why it failed, such as the task's error.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// An evaluator that failed, or a score it gave that Langfuse wouldn't accept.
+#[derive(Debug, Clone)]
+pub struct EvaluatorFailure {
+    pub(super) evaluator: String,
+    pub(super) item_index: Option<usize>,
+    pub(super) message: String,
+}
+
+impl EvaluatorFailure {
+    /// The name the evaluator was registered under.
+    pub fn evaluator(&self) -> &str {
+        &self.evaluator
+    }
+
+    /// The position among the items given of the item it evaluated, or `None` for a run evaluator.
+    pub fn item_index(&self) -> Option<usize> {
+        self.item_index
+    }
+
+    /// Why it failed, such as the evaluator's error.
     pub fn message(&self) -> &str {
         &self.message
     }

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::result::ExperimentResult;
+use super::evaluation::{Evaluator, EvaluatorInput, IntoScores};
+use super::result::{ExperimentResult, ItemResult};
 use super::runner::{self, Experiment};
 use super::{DatasetSource, ExperimentItem};
 use crate::client::Langfuse;
@@ -32,8 +33,16 @@ type TaskFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send 
 pub struct ExperimentBuilder<'a, T = (), S = ()> {
     langfuse: &'a Langfuse,
     settings: Settings,
+    evaluators: Evaluators<'a>,
     task: T,
     source: PhantomData<S>,
+}
+
+/// The evaluators of each successful item, and of the run, in the order they were added.
+#[derive(Debug, Default)]
+struct Evaluators<'a> {
+    items: Vec<Evaluator<'a, EvaluatorInput>>,
+    run: Vec<Evaluator<'a, Vec<ItemResult>>>,
 }
 
 /// What an experiment is set to run on and record.
@@ -78,6 +87,7 @@ impl<'a> ExperimentBuilder<'a> {
                 dataset: None,
                 max_concurrency: DEFAULT_MAX_CONCURRENCY,
             },
+            evaluators: Evaluators::default(),
             task: (),
             source: PhantomData,
         }
@@ -107,6 +117,7 @@ impl<'a, T> ExperimentBuilder<'a, T> {
         ExperimentBuilder {
             langfuse: self.langfuse,
             settings: self.settings,
+            evaluators: self.evaluators,
             task: self.task,
             source: PhantomData,
         }
@@ -116,7 +127,8 @@ impl<'a, T> ExperimentBuilder<'a, T> {
 impl<'a, S> ExperimentBuilder<'a, (), S> {
     /// Sets the task that runs on each item, such as
     /// `.task(|item: ExperimentItem| async move { answer(&item.input).await })`. It returns the
-    /// item's output, recorded as JSON, or an error that fails only that item.
+    /// item's output, recorded as JSON, or an error that fails only that item. An output that
+    /// can't be represented as JSON fails the item too.
     ///
     /// The task may borrow from its surroundings, such as the Langfuse service.
     pub fn task<F, Fut, O, E>(self, task: F) -> ExperimentBuilder<'a, ExperimentTask<'a>, S>
@@ -130,7 +142,8 @@ impl<'a, S> ExperimentBuilder<'a, (), S> {
             let output = task(item);
             Box::pin(async move {
                 match output.await {
-                    Ok(output) => Ok(payload(output).unwrap_or_default()),
+                    Ok(output) => serde_json::to_value(output)
+                        .map_err(|error| format!("the task's output can't be represented as JSON: {error}")),
                     Err(error) => Err(error.to_string()),
                 }
             })
@@ -139,16 +152,23 @@ impl<'a, S> ExperimentBuilder<'a, (), S> {
         ExperimentBuilder {
             langfuse: self.langfuse,
             settings: self.settings,
+            evaluators: self.evaluators,
             task,
             source: self.source,
         }
     }
 }
 
-impl<T, S> ExperimentBuilder<'_, T, S> {
+impl<'a, T, S> ExperimentBuilder<'a, T, S> {
     /// Adds `items` to run the task on.
+    ///
+    /// They're local items, even one taken from a dataset's results with
+    /// [`ItemResult::item`](crate::ItemResult::item): it isn't recorded as an item of its dataset,
+    /// so an experiment's items still come from one dataset at most. It keeps its dataset item's
+    /// id, so Langfuse lines its results up with the dataset item's.
     pub fn on_items(mut self, items: impl IntoIterator<Item = ExperimentItem>) -> Self {
-        self.settings.items.extend(items);
+        let local = items.into_iter().map(|item| ExperimentItem { dataset: None, ..item });
+        self.settings.items.extend(local);
         self
     }
 
@@ -174,6 +194,46 @@ impl<T, S> ExperimentBuilder<'_, T, S> {
         self
     }
 
+    /// Adds an evaluator, registered as `name`, that judges each item whose task succeeded from
+    /// its [`EvaluatorInput`], such as
+    /// `.evaluator("exact", |case| async move { Ok::<_, Error>(exact(&case)) })`. It returns a
+    /// [`Score`](crate::Score), a `Vec` of them, or an error.
+    ///
+    /// The evaluators of an item run one after another, in the order they were added, each inside
+    /// an `evaluator` observation named `name` under the item's `experiment-item-evaluation`
+    /// observation. Their scores are sent as scores of the item's task observation, whatever they
+    /// target, and are always sent, whatever `LANGFUSE_SAMPLE_RATE` says. An evaluator's error, or
+    /// a score Langfuse wouldn't accept, is listed in [`ExperimentResult::evaluator_failures`],
+    /// and the other evaluators carry on.
+    pub fn evaluator<F, Fut, R, E>(mut self, name: impl Into<String>, evaluator: F) -> Self
+    where
+        F: Fn(EvaluatorInput) -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<R, E>> + Send + 'a,
+        R: IntoScores,
+        E: Display,
+    {
+        self.evaluators.items.push(Evaluator::new(name.into(), evaluator));
+        self
+    }
+
+    /// Adds an evaluator, registered as `name`, that judges the whole run from the results of the
+    /// items whose task succeeded, such as an average. It returns a [`Score`](crate::Score), a
+    /// `Vec` of them, or an error.
+    ///
+    /// Run evaluators run one after another once every item has, in the order they were added.
+    /// Their scores are sent as scores of the dataset run whose id is the experiment id, whatever
+    /// they target, and failures are listed like the item evaluators'.
+    pub fn run_evaluator<F, Fut, R, E>(mut self, name: impl Into<String>, evaluator: F) -> Self
+    where
+        F: Fn(Vec<ItemResult>) -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<R, E>> + Send + 'a,
+        R: IntoScores,
+        E: Display,
+    {
+        self.evaluators.run.push(Evaluator::new(name.into(), evaluator));
+        self
+    }
+
     /// How many items run at once, 50 unless set. Items start in order as earlier ones finish,
     /// and their results keep the order they were given in.
     pub fn max_concurrency(mut self, limit: usize) -> Self {
@@ -183,6 +243,10 @@ impl<T, S> ExperimentBuilder<'_, T, S> {
 
     /// The id Langfuse groups the run's items under. It defaults to a random one, or for a
     /// dataset's items to one derived from the project, the dataset and the run name.
+    ///
+    /// It mustn't be blank or contain a comma, as Langfuse reads a comma in the experiment ids
+    /// its reads filter by as separating several ids; [`run`](Self::run) returns an error before
+    /// any item runs otherwise.
     pub fn experiment_id(mut self, experiment_id: impl Into<String>) -> Self {
         self.settings.experiment_id = Some(experiment_id.into());
         self
@@ -200,9 +264,10 @@ impl<'a, S> ExperimentBuilder<'a, ExperimentTask<'a>, S> {
     /// carry the trace attributes of the request that runs them, such as the user set with
     /// [`Langfuse::identify`].
     ///
-    /// An item whose task fails, or that has no input, ends its observations with level `ERROR`
-    /// and is listed in [`ExperimentResult::failures`]; the other items carry on. Without keys or
-    /// with tracing disabled, the task still runs on every item, and nothing is sent.
+    /// An item whose task fails, or that has no input or a blank id, ends its observations with
+    /// level `ERROR` and is listed in [`ExperimentResult::failures`]; the other items carry on.
+    /// Without keys or with tracing disabled, the task still runs on every item, and nothing is
+    /// sent.
     ///
     /// When the items can be sent, the run links to its results in the project the keys belong
     /// to, which it asks Langfuse for once per service. If that fails, it logs a warning and
@@ -213,8 +278,8 @@ impl<'a, S> ExperimentBuilder<'a, ExperimentTask<'a>, S> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidExperiment`] when the experiment id is blank or the maximum concurrency is
-    /// 0, before any item runs.
+    /// [`Error::InvalidExperiment`] when the experiment id is blank or contains a comma, or the
+    /// maximum concurrency is 0, before any item runs.
     pub async fn run(self) -> Result<ExperimentResult, Error> {
         let settings = self.settings;
         if settings.max_concurrency == 0 {
@@ -241,6 +306,8 @@ impl<'a, S> ExperimentBuilder<'a, ExperimentTask<'a>, S> {
             metadata: settings.metadata,
             max_concurrency: settings.max_concurrency,
             task: self.task,
+            item_evaluators: self.evaluators.items,
+            run_evaluators: self.evaluators.run,
         };
         Ok(experiment.run(settings.items).await)
     }

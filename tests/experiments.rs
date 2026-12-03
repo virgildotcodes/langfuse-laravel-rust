@@ -4,15 +4,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use langfuse::{
-    DatasetSnapshot, Error, ExperimentItem, ExperimentResult, Langfuse, LangfuseServiceProvider, TraceCarrier,
-};
+use langfuse::{Error, ExperimentItem, ExperimentResult, Langfuse, LangfuseServiceProvider, TraceCarrier};
 use laravel::container::Inject;
 use laravel::http::client::{self, HttpFake};
 use laravel::queue::{Queueable, job};
 use laravel::time::Timestamp;
 use opentelemetry_proto::tonic::trace::v1::Span;
 use serde_json::{Value, json};
+use support::datasets::{DATASET_ID, answer_dataset, dataset_item, snapshot};
 use support::host::Host;
 use support::stub::Stub;
 use support::{
@@ -89,69 +88,8 @@ fn project_lookups(http: &HttpFake) -> usize {
         .count()
 }
 
-/// The project and dataset of the cross-SDK golden vectors for stable experiment ids.
+/// The project of the cross-SDK golden vectors for stable experiment ids.
 const GOLDEN_PROJECT_ID: &str = "7a88fb47-b4e2-43b8-a06c-a5ce950dc53a";
-const DATASET_ID: &str = "cm9x1dataset0000000000001";
-
-/// A dataset item of the `capitals` dataset, as Langfuse sends it.
-fn dataset_item(id: &str, input: Value, expected_output: Value, metadata: Value) -> Value {
-    json!({
-        "id": id,
-        "status": "ACTIVE",
-        "input": input,
-        "expectedOutput": expected_output,
-        "metadata": metadata,
-        "sourceTraceId": null,
-        "sourceObservationId": null,
-        "datasetId": DATASET_ID,
-        "datasetName": "capitals",
-        "createdAt": "2026-01-02T03:04:05.000Z",
-        "updatedAt": "2026-01-03T03:04:05.000Z",
-        "version": "2026-01-03T03:04:05.000Z",
-        "mediaReferences": null,
-    })
-}
-
-/// Answers the project lookup with `project_id` and the `capitals` dataset with `items` in the
-/// current application scope, every answer checked against the pinned spec, for as long as the
-/// returned fake is kept.
-fn answer_dataset(project_id: &str, items: Value) -> HttpFake {
-    let dataset = json!({
-        "id": DATASET_ID,
-        "name": "capitals",
-        "description": null,
-        "metadata": null,
-        "inputSchema": null,
-        "expectedOutputSchema": null,
-        "projectId": project_id,
-        "createdAt": "2026-01-02T03:04:05.000Z",
-        "updatedAt": "2026-01-03T03:04:05.000Z",
-    });
-    let page = json!({
-        "data": items,
-        "meta": {"page": 1, "limit": 50, "totalItems": items.as_array().unwrap().len(), "totalPages": 1},
-    });
-    for (path, body) in [
-        ("/api/public/v2/datasets/{datasetName}", &dataset),
-        ("/api/public/dataset-items", &page),
-    ] {
-        openapi::check_response("GET", path, 200, body).unwrap_or_else(|problem| panic!("{problem}"));
-    }
-
-    answer_projects(project_id)
-        .with("*/api/public/v2/datasets/capitals", dataset)
-        .with("*/api/public/dataset-items*", page)
-}
-
-/// The `capitals` dataset at `version`, or its latest items.
-async fn snapshot(langfuse: &Langfuse, version: Option<Timestamp>) -> DatasetSnapshot {
-    let request = langfuse.datasets().get("capitals");
-    let request = match version {
-        Some(version) => request.version(version),
-        None => request,
-    };
-    request.fetch().await.unwrap()
-}
 
 /// The capital of the country an item's input names, as JSON.
 async fn capital_of(item: ExperimentItem) -> Result<&'static str, String> {
@@ -601,6 +539,95 @@ async fn items_without_input_fail() {
 }
 
 #[laravel::test]
+async fn items_with_a_value_that_is_not_json_fail() {
+    let stub = Stub::start();
+    let calls = AtomicUsize::new(0);
+    let grid = || std::collections::BTreeMap::from([((0, 0), 1)]);
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([
+                ExperimentItem::new(grid()).id("input"),
+                ExperimentItem::new("France").expected_output(grid()).id("expected"),
+                ExperimentItem::new("France").metadata(grid()).id("metadata"),
+            ])
+            .task(|item| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                capital(item)
+            })
+            .run()
+            .await
+            .unwrap();
+
+        assert!(result.items().is_empty());
+        let failures: Vec<(&str, &str)> = result
+            .failures()
+            .iter()
+            .map(|failure| (failure.item_id(), failure.message()))
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                (
+                    "input",
+                    "the experiment item's input can't be represented as JSON: key must be a string"
+                ),
+                (
+                    "expected",
+                    "the experiment item's expected output can't be represented as JSON: key must be a string"
+                ),
+                (
+                    "metadata",
+                    "the experiment item's metadata can't be represented as JSON: key must be a string"
+                ),
+            ]
+        );
+        let spans = exported_spans(&stub);
+        for failure in result.failures() {
+            let run = span_in(&spans, failure.trace_id(), RUN);
+            assert_eq!(error_message(run), Some(failure.message()));
+        }
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[laravel::test]
+async fn items_with_a_blank_id_fail() {
+    let stub = Stub::start();
+    let tasks = Mutex::new(Vec::new());
+
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France").id(" "), ExperimentItem::new("Japan")])
+            .task(|item| {
+                tasks.lock().unwrap().push(item.input.clone());
+                capital(item)
+            })
+            .run()
+            .await
+            .unwrap();
+
+        let [japan] = result.items() else {
+            panic!("expected one result, got {:?}", result.items());
+        };
+        assert_eq!(japan.index(), 1);
+        let [blank] = result.failures() else {
+            panic!("expected one failure, got {:?}", result.failures());
+        };
+        assert_eq!((blank.index(), blank.item_id()), (0, " "));
+        assert_eq!(blank.message(), "the experiment item's id is blank");
+        let spans = exported_spans(&stub);
+        let run = span_in(&spans, blank.trace_id(), RUN);
+        assert_eq!(error_message(run), Some("the experiment item's id is blank"));
+    })
+    .await;
+    assert_eq!(*tasks.lock().unwrap(), [json!("Japan")]);
+}
+
+#[laravel::test]
 async fn local_item_ids_hash_their_input() {
     let stub = Stub::start();
 
@@ -736,6 +763,39 @@ async fn a_job_dispatched_from_a_task_joins_the_item() {
 }
 
 #[laravel::test]
+async fn a_task_closure_records_its_preamble_inside_the_task() {
+    let stub = Stub::start();
+
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("capitals")
+            .on_items([ExperimentItem::new("France")])
+            .task(|_| {
+                let carrier = langfuse.carrier();
+                langfuse.event("prep", ());
+                async move { Ok::<_, Error>(carrier) }
+            })
+            .run()
+            .await
+            .unwrap();
+        let carrier = serde_json::from_value(result.items()[0].output().clone()).unwrap();
+        continue_item(langfuse, carrier).await;
+        langfuse.flush().await;
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    let task_id = hex(&named(&spans, TASK).span_id);
+    for name in ["prep", "resumed"] {
+        assert_eq!(
+            attribute(named(&spans, name), ROOT_OBSERVATION_ID),
+            Some(task_id.as_str()),
+            "{name}"
+        );
+    }
+}
+
+#[laravel::test]
 async fn run_returns_after_delivering_the_items() {
     let stub = Stub::start();
 
@@ -801,6 +861,36 @@ async fn a_blank_experiment_id_is_rejected_before_any_task_runs() {
             .await;
 
         assert!(matches!(result, Err(Error::InvalidExperiment(_))), "{result:?}");
+        langfuse.flush().await;
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(stub.requests().is_empty());
+}
+
+#[laravel::test]
+async fn an_experiment_id_with_a_comma_is_rejected() {
+    let stub = Stub::start();
+    let calls = AtomicUsize::new(0);
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        for experiment_id in ["east,west", ","] {
+            let result = langfuse
+                .experiment("capitals")
+                .experiment_id(experiment_id)
+                .on_items([ExperimentItem::new("France")])
+                .task(|item| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    capital(item)
+                })
+                .run()
+                .await;
+
+            assert!(
+                matches!(&result, Err(Error::InvalidExperiment(problem)) if problem.contains("comma")),
+                "{experiment_id:?}: {result:?}"
+            );
+        }
         langfuse.flush().await;
     })
     .await;
@@ -1129,6 +1219,65 @@ async fn items_of_a_versioned_snapshot_record_the_version() {
         assert_eq!(version_of(&traces[0], "answer"), None);
         assert_eq!(version_of(&traces[1], RUN), None);
         assert_eq!(version_of(&traces[1], TASK), None);
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn dataset_items_added_as_items_run_as_local_items_with_their_ids() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let items = json!([dataset_item(
+            "item-1",
+            json!({"country": "France"}),
+            json!("Paris"),
+            json!(null)
+        )]);
+        let version: Timestamp = "2026-01-21T14:35:42.125Z".parse().unwrap();
+        let _langfuse_api = answer_dataset(PROJECT_ID, items);
+        let capitals = snapshot(langfuse, Some(version)).await;
+        let first = langfuse
+            .experiment("capitals")
+            .on(&capitals)
+            .task(capital_of)
+            .run()
+            .await
+            .unwrap();
+        let rerun = first.items()[0].item().clone();
+        let result = langfuse
+            .experiment("capitals")
+            .on(&capitals)
+            .on_items([rerun])
+            .task(capital_of)
+            .run()
+            .await
+            .unwrap();
+
+        let spans = exported_spans(&stub);
+        let [hosted, local] = result.items() else {
+            panic!("expected two results, got {:?}", result.items());
+        };
+        assert_eq!(local.item_id(), "item-1");
+        assert_eq!(
+            attribute(
+                span_in(&spans, hosted.trace_id(), RUN),
+                "langfuse.experiment.dataset.id"
+            ),
+            Some(DATASET_ID)
+        );
+        for name in [RUN, TASK] {
+            let span = span_in(&spans, local.trace_id(), name);
+            assert_eq!(attribute(span, "langfuse.experiment.item.id"), Some("item-1"), "{name}");
+            for key in [
+                "langfuse.experiment.dataset.id",
+                "langfuse.experiment.item.version",
+                "langfuse.observation.metadata.dataset_id",
+                "langfuse.observation.metadata.dataset_item_id",
+            ] {
+                assert_eq!(attribute(span, key), None, "{name} {key}");
+            }
+        }
     })
     .await;
 }

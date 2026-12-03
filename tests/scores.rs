@@ -6,38 +6,11 @@ use langfuse::{Delivery, Error, Langfuse, LangfuseServiceProvider, Score, ScoreV
 use laravel::time::Timestamp;
 use opentelemetry::trace::{SpanId, TraceId};
 use serde_json::{Map, Value, json};
-use support::stub::{Request, Response, Stub};
-use support::{TRACES_PATH, exported_spans, exporting_to, exporting_with, openapi};
+use support::stub::{Response, Stub};
+use support::{TRACES_PATH, exported_spans, exporting_to, exporting_with, score_requests, sent_scores};
 
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 const OBSERVATION_ID: &str = "00f067aa0ba902b7";
-
-fn score_requests(stub: &Stub) -> Vec<Request> {
-    stub.requests()
-        .into_iter()
-        .filter(|request| request.path == "/api/public/scores")
-        .collect()
-}
-
-/// Every score the stub received, in the order it received them, each request checked against the
-/// pinned OpenAPI spec.
-fn sent_scores(stub: &Stub) -> Vec<Map<String, Value>> {
-    score_requests(stub)
-        .iter()
-        .inspect(|request| {
-            openapi::check_request(&request.method, &request.path, &request.body)
-                .unwrap_or_else(|problem| panic!("{problem}"));
-        })
-        .flat_map(|request| match request.json() {
-            Value::Array(scores) => scores,
-            body => panic!("expected an array of scores, got {body}"),
-        })
-        .map(|score| match score {
-            Value::Object(score) => score,
-            score => panic!("expected a score object, got {score}"),
-        })
-        .collect()
-}
 
 /// `score` without its generated id and timestamp.
 fn described(score: &Map<String, Value>) -> Value {

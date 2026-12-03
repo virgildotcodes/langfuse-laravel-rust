@@ -174,7 +174,8 @@ impl Score {
         }
     }
 
-    fn problem(&self) -> Option<&'static str> {
+    /// Why Langfuse wouldn't accept the score, if it wouldn't.
+    pub(crate) fn problem(&self) -> Option<&'static str> {
         if self.name.is_empty() {
             return Some("it has no name");
         }

@@ -6,14 +6,20 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 
 use super::builder::ExperimentTask;
-use super::result::{ExperimentResult, ItemFailure, ItemResult};
+use super::evaluation::{Evaluations, Evaluator, EvaluatorInput, recorded};
+use super::result::{EvaluatorFailure, ExperimentResult, ItemFailure, ItemResult};
 use super::{ExperimentContext, ExperimentItem, ItemRecord, short_hash};
 use crate::client::Langfuse;
 use crate::error::Error;
 use crate::observation::ObservationBuilder;
+use crate::score::Score;
 
 /// Why an item without input fails.
 const NO_INPUT: &str = "the experiment item has no input";
+
+/// Why an item with a blank id fails: Langfuse leaves an item with an empty id out of the
+/// experiment's items.
+const BLANK_ID: &str = "the experiment item's id is blank";
 
 /// An experiment run, with its id and run name settled.
 pub(super) struct Experiment<'a> {
@@ -26,12 +32,18 @@ pub(super) struct Experiment<'a> {
     pub(super) metadata: Map<String, Value>,
     pub(super) max_concurrency: usize,
     pub(super) task: ExperimentTask<'a>,
+    pub(super) item_evaluators: Vec<Evaluator<'a, EvaluatorInput>>,
+    pub(super) run_evaluators: Vec<Evaluator<'a, Vec<ItemResult>>>,
 }
 
-/// The experiment id set explicitly, if any, which mustn't be blank.
+/// The experiment id set explicitly, if any, which mustn't be blank or hold a comma, as Langfuse
+/// reads a comma in an experiment id filter as separating several ids.
 pub(super) fn explicit_id(explicit: Option<String>) -> Result<Option<String>, Error> {
     match explicit {
         Some(id) if id.trim().is_empty() => Err(Error::InvalidExperiment("its experiment id is blank".to_owned())),
+        Some(id) if id.contains(',') => Err(Error::InvalidExperiment(format!(
+            "its experiment id {id:?} contains a comma, which Langfuse reads as separating ids"
+        ))),
         explicit => Ok(explicit),
     }
 }
@@ -96,7 +108,8 @@ pub(super) fn default_run_name(name: &str) -> String {
 }
 
 impl Experiment<'_> {
-    /// Runs the task on every item and flushes their observations.
+    /// Runs the task and item evaluators on every item, then the run evaluators on the successful
+    /// items, and flushes the observations and scores.
     pub(super) async fn run(self, items: Vec<ExperimentItem>) -> ExperimentResult {
         let experiment = &self;
         let Ok(outcomes) = laravel::task::map(
@@ -105,7 +118,16 @@ impl Experiment<'_> {
             |(index, item)| async move { Ok::<_, Infallible>(experiment.item(index, item).await) },
         )
         .await;
-        let (items, failures): (Vec<_>, Vec<_>) = outcomes.into_iter().partition(Result::is_ok);
+        let (mut items, mut failures, mut evaluator_failures) = (Vec::new(), Vec::new(), Vec::new());
+        for (outcome, item_evaluator_failures) in outcomes {
+            match outcome {
+                Ok(item) => items.push(item),
+                Err(failure) => failures.push(failure),
+            }
+            evaluator_failures.extend(item_evaluator_failures);
+        }
+        let run_evaluations = self.evaluate_run(&items).await;
+        evaluator_failures.extend(run_evaluations.failures);
         let delivery = self.langfuse.flush().await;
 
         ExperimentResult {
@@ -114,14 +136,21 @@ impl Experiment<'_> {
             description: self.description,
             experiment_id: self.id,
             experiment_url: self.url,
-            items: items.into_iter().flatten().collect(),
-            failures: failures.into_iter().filter_map(Result::err).collect(),
+            items,
+            failures,
+            run_scores: run_evaluations.scores,
+            evaluator_failures,
             delivery,
         }
     }
 
-    /// Runs the task on `item` inside its run and task observations.
-    async fn item(&self, index: usize, item: ExperimentItem) -> Result<ItemResult, ItemFailure> {
+    /// Runs the task on `item` inside its run and task observations, then, when it succeeds, the
+    /// item evaluators, and returns the item's result with the evaluators' failures.
+    async fn item(
+        &self,
+        index: usize,
+        item: ExperimentItem,
+    ) -> (Result<ItemResult, ItemFailure>, Vec<EvaluatorFailure>) {
         let item_id = item.resolved_id();
         let context = ExperimentContext::new(
             self.id.clone(),
@@ -138,43 +167,65 @@ impl Experiment<'_> {
         });
 
         let mut trace_id = String::new();
+        let mut evaluator_failures = Vec::new();
         let outcome = self
             .observed(self.langfuse.span("experiment-item-run"), &item, &record)
             .experiment_item_run(Arc::new(context.clone()))
             .run(async |run| {
                 trace_id = run.trace_id();
+                if let Some(problem) = item.unrepresentable() {
+                    return Err(problem.to_owned());
+                }
                 if item.input.is_null() {
                     return Err(NO_INPUT.to_owned());
                 }
+                if item_id.trim().is_empty() {
+                    return Err(BLANK_ID.to_owned());
+                }
 
-                let (output, task_observation_id) = self
+                let (output, task_observation_id, context) = self
                     .observed(self.langfuse.span("experiment-item-task"), &item, &record)
                     .run(async |task| {
                         let context = Arc::new(context.with_root_observation(task.id()));
                         run.set_experiment(context.clone());
                         task.set_experiment(context.clone());
+                        // Called inside the scope, so a task's code before its future sees the item.
                         let output = task
                             .scope()
-                            .in_experiment(context)
-                            .enter(self.task.call(item.clone()))
+                            .in_experiment(context.clone())
+                            .enter(async { self.task.call(item.clone()).await })
                             .await?;
                         task.output(&output);
-                        Ok::<_, String>((output, task.id()))
+                        Ok::<_, String>((output, task.id(), context))
                     })
                     .await?;
                 run.output(&output);
-                Ok((output, task_observation_id))
+
+                let case = EvaluatorInput::new(
+                    item.input.clone(),
+                    output.clone(),
+                    item.expected_output.clone(),
+                    item.metadata.clone(),
+                );
+                let evaluations = run
+                    .scope()
+                    .in_experiment(context)
+                    .enter(self.evaluate_item(index, case, &run.trace_id(), &task_observation_id))
+                    .await;
+                evaluator_failures = evaluations.failures;
+                Ok((output, task_observation_id, evaluations.scores))
             })
             .await;
 
-        match outcome {
-            Ok((output, task_observation_id)) => Ok(ItemResult {
+        let outcome = match outcome {
+            Ok((output, task_observation_id, scores)) => Ok(ItemResult {
                 index,
                 item,
                 item_id,
                 output,
                 trace_id,
                 task_observation_id,
+                scores,
             }),
             Err(message) => Err(ItemFailure {
                 index,
@@ -182,7 +233,59 @@ impl Experiment<'_> {
                 trace_id,
                 message,
             }),
+        };
+        (outcome, evaluator_failures)
+    }
+
+    /// Runs the item evaluators on the item at `index` one after another, each inside an
+    /// `evaluator` observation under an `experiment-item-evaluation` one, and sends their scores
+    /// as scores of its task observation from inside that subtree.
+    async fn evaluate_item(
+        &self,
+        index: usize,
+        case: EvaluatorInput,
+        trace_id: &str,
+        task_observation_id: &str,
+    ) -> Evaluations {
+        let mut evaluations = Evaluations::default();
+        if self.item_evaluators.is_empty() {
+            return evaluations;
         }
+
+        self.langfuse
+            .span("experiment-item-evaluation")
+            .run_infallible(async |_| {
+                for evaluator in &self.item_evaluators {
+                    let returned = self
+                        .langfuse
+                        .evaluator(evaluator.name.clone())
+                        .input(&case)
+                        .run(async |observation| {
+                            let scores = evaluator.evaluate(case.clone()).await?;
+                            observation.output(recorded(&scores));
+                            Ok::<_, String>(scores)
+                        })
+                        .await;
+                    evaluations.settle(self.langfuse, &evaluator.name, Some(index), returned, |score| {
+                        score.observation(trace_id, task_observation_id)
+                    });
+                }
+            })
+            .await;
+        evaluations
+    }
+
+    /// Runs the run evaluators on the successful `items` one after another and sends their scores
+    /// as scores of the dataset run whose id is the experiment id.
+    async fn evaluate_run(&self, items: &[ItemResult]) -> Evaluations {
+        let mut evaluations = Evaluations::default();
+        for evaluator in &self.run_evaluators {
+            let returned = evaluator.evaluate(items.to_vec()).await;
+            evaluations.settle(self.langfuse, &evaluator.name, None, returned, |score: Score| {
+                score.dataset_run(&self.id)
+            });
+        }
+        evaluations
     }
 
     /// `observation` as an item's run or task observation: with the item's input, its record and

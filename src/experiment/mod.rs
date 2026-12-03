@@ -1,8 +1,10 @@
 mod builder;
 mod context;
+mod evaluation;
 mod result;
 mod runner;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use laravel::time::Timestamp;
@@ -12,10 +14,10 @@ use sha2::{Digest, Sha256};
 
 pub use builder::{ExperimentBuilder, ExperimentTask};
 pub(crate) use context::{ExperimentContext, ItemRecord};
-pub use result::{ExperimentResult, ItemFailure, ItemResult};
+pub use evaluation::{EvaluatorInput, IntoScores};
+pub use result::{EvaluatorFailure, ExperimentResult, ItemFailure, ItemResult};
 
 use crate::datasets::DatasetItem;
-use crate::observation::payload;
 
 /// An item an experiment runs its task on: an input, the output expected for it and its metadata,
 /// such as `ExperimentItem::new("France").expected_output("Paris")`.
@@ -34,6 +36,8 @@ pub struct ExperimentItem {
     id: Option<String>,
     /// The dataset it's an item of, for an item of a dataset snapshot.
     dataset: Option<Arc<DatasetSource>>,
+    /// Why each field given a value that can't be represented as JSON fails the item.
+    unrepresentable: BTreeMap<&'static str, String>,
 }
 
 /// The Langfuse dataset an experiment's items come from, as of the version they were fetched at.
@@ -44,15 +48,19 @@ pub(crate) struct DatasetSource {
 }
 
 impl ExperimentItem {
-    /// An item with `input`, which counts as no input when it can't be represented as JSON.
+    /// An item with `input`. An input that can't be represented as JSON fails the item without
+    /// running the task.
     pub fn new(input: impl Serialize) -> Self {
-        Self {
-            input: payload(input).unwrap_or_default(),
+        let mut item = Self {
+            input: Value::Null,
             expected_output: None,
             metadata: None,
             id: None,
             dataset: None,
-        }
+            unrepresentable: BTreeMap::new(),
+        };
+        item.input = item.json("input", input).unwrap_or_default();
+        item
     }
 
     /// The experiment item for `item` of the dataset `dataset`, identified by the item's id.
@@ -63,26 +71,45 @@ impl ExperimentItem {
             metadata: item.metadata().cloned(),
             id: Some(item.id().to_owned()),
             dataset: Some(dataset.clone()),
+            unrepresentable: BTreeMap::new(),
         }
     }
 
-    /// The output the task should produce, or none with a warning when it can't be represented as
-    /// JSON.
+    /// The output the task should produce. One that can't be represented as JSON fails the item
+    /// without running the task.
     pub fn expected_output(mut self, expected_output: impl Serialize) -> Self {
-        self.expected_output = payload(expected_output);
+        self.expected_output = self.json("expected output", expected_output);
         self
     }
 
-    /// The item's metadata, such as `json!({"region": "europe"})`, or none with a warning when it
-    /// can't be represented as JSON.
+    /// The item's metadata, such as `json!({"region": "europe"})`. Metadata that can't be
+    /// represented as JSON fails the item without running the task.
     pub fn metadata(mut self, metadata: impl Serialize) -> Self {
-        self.metadata = payload(metadata);
+        self.metadata = self.json("metadata", metadata);
         self
+    }
+
+    /// `value` as JSON, or `None`, recording why the item fails, when it can't be represented as
+    /// JSON.
+    fn json(&mut self, field: &'static str, value: impl Serialize) -> Option<Value> {
+        self.unrepresentable.remove(field);
+        serde_json::to_value(value)
+            .inspect_err(|error| {
+                let problem = format!("the experiment item's {field} can't be represented as JSON: {error}");
+                self.unrepresentable.insert(field, problem);
+            })
+            .ok()
+    }
+
+    /// Why the item fails without running the task, if a value given to it can't be represented
+    /// as JSON.
+    fn unrepresentable(&self) -> Option<&str> {
+        self.unrepresentable.values().next().map(String::as_str)
     }
 
     /// The id Langfuse identifies the item by in the experiment's results. Without one it's the
     /// first 16 hex digits of the SHA-256 of the input: of a string's own text, or of any other
-    /// value's compact JSON.
+    /// value's compact JSON. A blank id fails the item without running the task.
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
         self

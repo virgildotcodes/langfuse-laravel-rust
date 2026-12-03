@@ -22,7 +22,10 @@ pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
 pub use datasets::{Dataset, DatasetItem, DatasetItemStatus, DatasetSnapshot, NewDataset, NewDatasetItem};
 pub use error::Error;
-pub use experiment::{ExperimentBuilder, ExperimentItem, ExperimentResult, ExperimentTask, ItemFailure, ItemResult};
+pub use experiment::{
+    EvaluatorFailure, EvaluatorInput, ExperimentBuilder, ExperimentItem, ExperimentResult, ExperimentTask, IntoScores,
+    ItemFailure, ItemResult,
+};
 pub use ingestion::{Delivery, FlushReport};
 pub use observation::{
     Generation, Kind, Observation, ObservationBuilder, ObservationHandle, TraceAttributes, TraceCarrier,
