@@ -48,3 +48,36 @@ impl<T> Page<T> {
         self.meta.total_pages
     }
 }
+
+/// One page of a list from the Langfuse API that pages with a cursor, such as
+/// [`Experiments::list`](crate::Experiments::list)'s experiments. Ask for the next page by passing
+/// its [`cursor`](Self::cursor) to the same query. A page may be empty while a cursor remains, as
+/// Langfuse may end a page before finding any entries, so read on until there's no cursor rather
+/// than stopping at an empty page.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct CursorPage<T> {
+    data: Vec<T>,
+    meta: CursorMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct CursorMeta {
+    cursor: Option<String>,
+}
+
+impl<T> CursorPage<T> {
+    /// The page's entries.
+    pub fn data(&self) -> &[T] {
+        &self.data
+    }
+
+    /// The page's entries, taken from the page.
+    pub fn into_data(self) -> Vec<T> {
+        self.data
+    }
+
+    /// The cursor for the next page, or `None` on the last page.
+    pub fn cursor(&self) -> Option<&str> {
+        self.meta.cursor.as_deref()
+    }
+}

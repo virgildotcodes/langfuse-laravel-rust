@@ -11,12 +11,13 @@ mod mask;
 mod observation;
 mod prompts;
 mod provider;
+mod reads;
 mod score;
 mod testing;
 
 pub use api::{
-    Api, DatasetItemsRequest, DatasetPageRequest, DatasetRequest, Datasets, Page, Project, Projects, PromptRequest,
-    PromptSelection, Prompts,
+    Api, CursorPage, DatasetItemsRequest, DatasetPageRequest, DatasetRequest, Datasets, ExperimentItemsQuery,
+    Experiments, ExperimentsQuery, Page, Project, Projects, PromptRequest, PromptSelection, Prompts,
 };
 pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
@@ -32,5 +33,6 @@ pub use observation::{
 };
 pub use prompts::{ChatEntry, ChatMessage, ChatPrompt, NewPrompt, Prompt, TextPrompt};
 pub use provider::LangfuseServiceProvider;
+pub use reads::{Experiment, ExperimentRunItem};
 pub use score::{Score, ScoreValue};
 pub use testing::RecordedObservation;
