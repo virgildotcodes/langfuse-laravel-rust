@@ -1,9 +1,11 @@
 use std::time::Duration;
 
+use laravel::context::Context;
 use laravel::http::Method;
 use laravel::http::client::{Backoff, Client, Error, PendingRequest, reqwest};
 
 use crate::config::LangfuseConfig;
+use crate::error::Error as LangfuseError;
 
 /// How many times a read is attempted while Langfuse is unreachable, rate limited or failing.
 const ATTEMPTS: u32 = 3;
@@ -41,6 +43,16 @@ impl ApiClient {
             base_url: config.base_url().to_owned(),
             timeout: config.timeout,
         })
+    }
+
+    /// The client for a call to the Langfuse API: [`LangfuseError::ApiDisabled`] without both
+    /// keys, and [`LangfuseError::OutsideApplication`] outside the application, where Laravel's
+    /// HTTP client and cache panic. Check it before any cache or HTTP work.
+    pub(crate) fn usable(client: Option<&Self>) -> Result<&Self, LangfuseError> {
+        let client = client.ok_or(LangfuseError::ApiDisabled)?;
+        Context::current()
+            .map(|_| client)
+            .ok_or(LangfuseError::OutsideApplication)
     }
 
     /// A `GET` request to `path` under the base URL, attempted again while Langfuse is

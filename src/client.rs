@@ -5,8 +5,9 @@ use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
-use crate::api::{ApiClient, Prompts};
+use crate::api::{Api, ApiClient, Project, Prompts};
 use crate::config::{LangfuseConfig, TraceLink};
+use crate::error::Error;
 use crate::ingestion::{FlushReport, Ingestion};
 use crate::mask::Mask;
 use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Scope, TraceAttributes, TraceCarrier};
@@ -209,9 +210,35 @@ impl Langfuse {
 
     /// Langfuse's prompt management, such as
     /// `langfuse.prompts().get("support").label("staging").fetch().await?`. It works while
-    /// tracing is disabled, as long as both keys are set.
+    /// tracing is disabled, as long as both keys are set, in the application's context, such as a
+    /// request, command or job.
     pub fn prompts(&self) -> Prompts<'_> {
         Prompts::new(self.api.as_ref(), &self.config, self.fake.as_ref())
+    }
+
+    /// Reads from the Langfuse API, such as `langfuse.api().projects().get().await?`. Like
+    /// [`prompts`](Self::prompts), it needs both keys and the application's context, such as a
+    /// request, command or job.
+    pub fn api(&self) -> Api<'_> {
+        Api::new(self.api.as_ref())
+    }
+
+    /// Checks the keys with Langfuse and returns the project they belong to, asking Langfuse
+    /// each time it's called. Useful at startup or in a health check, as recording observations
+    /// and scores never reports rejected keys to the caller.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoProject`] when the keys belong to no project, and otherwise as
+    /// [`Projects::get`](crate::Projects::get).
+    pub async fn auth_check(&self) -> Result<Project, Error> {
+        self.api()
+            .projects()
+            .get()
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(Error::NoProject)
     }
 
     /// Sends every finished observation and queued score now and reports what happened to the

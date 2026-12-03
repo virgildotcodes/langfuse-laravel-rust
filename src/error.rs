@@ -2,6 +2,7 @@ use crate::api::PromptSelection;
 
 /// Errors from the Langfuse integration.
 #[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The Langfuse settings can't work, so the application doesn't boot.
     #[error("the Langfuse configuration is invalid:{}", .0.iter().map(|problem| format!("\n  - {problem}")).collect::<String>())]
@@ -10,6 +11,17 @@ pub enum Error {
     /// The Langfuse API, such as prompt management, needs both keys, and they aren't both set.
     #[error("the Langfuse API is off because `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` aren't both set")]
     ApiDisabled,
+
+    /// The Langfuse API needs the application's context, such as a request, command or job, and it
+    /// was called outside it, such as in a task spawned with `tokio::spawn`.
+    #[error(
+        "the Langfuse API needs the application's context, such as a request, command or job; it was called outside it, such as in a task spawned with `tokio::spawn`"
+    )]
+    OutsideApplication,
+
+    /// The keys belong to no Langfuse project, so they can't record or read anything.
+    #[error("the Langfuse keys belong to no project")]
+    NoProject,
 
     /// Langfuse has no version of the prompt `name` matching `selection`.
     #[error("Langfuse has no prompt `{name}` {selection}")]

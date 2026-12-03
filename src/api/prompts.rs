@@ -9,7 +9,8 @@ use crate::error::Error;
 use crate::prompts::{self, ChatMessage, NewPrompt, Prompt};
 use crate::testing::Fake;
 
-/// Langfuse's prompt management, from `langfuse.prompts()`.
+/// Langfuse's prompt management, from `langfuse.prompts()`. It needs the application's context,
+/// such as a request, command or job, as Laravel's HTTP client and cache do.
 #[derive(Debug, Clone, Copy)]
 pub struct Prompts<'a> {
     api: Option<&'a ApiClient>,
@@ -44,10 +45,10 @@ impl<'a> Prompts<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::ApiDisabled`] without both keys, and [`Error::Api`] when Langfuse can't be reached
-    /// or rejects the version.
+    /// [`Error::ApiDisabled`] without both keys, [`Error::OutsideApplication`] outside the
+    /// application, and [`Error::Api`] when Langfuse can't be reached or rejects the version.
     pub async fn create(&self, prompt: NewPrompt) -> Result<Prompt, Error> {
-        let api = self.api.ok_or(Error::ApiDisabled)?;
+        let api = ApiClient::usable(self.api)?;
         let created = api.post("/api/public/v2/prompts").json(&prompt).await?.json()?;
         self.forget_cached_versions(prompt.name()).await;
 
@@ -60,15 +61,16 @@ impl<'a> Prompts<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::ApiDisabled`] without both keys, and [`Error::Api`] when Langfuse can't be reached
-    /// or rejects the change, such as when it has no such prompt version.
+    /// [`Error::ApiDisabled`] without both keys, [`Error::OutsideApplication`] outside the
+    /// application, and [`Error::Api`] when Langfuse can't be reached or rejects the change, such
+    /// as when it has no such prompt version.
     pub async fn update_labels(
         &self,
         name: &str,
         version: u32,
         labels: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<Prompt, Error> {
-        let api = self.api.ok_or(Error::ApiDisabled)?;
+        let api = ApiClient::usable(self.api)?;
         let labels: Vec<String> = labels.into_iter().map(Into::into).collect();
         let updated = api
             .patch("/api/public/v2/prompts/{name}/versions/{version}")
@@ -164,9 +166,9 @@ impl PromptRequest<'_> {
     /// # Errors
     ///
     /// Without a fallback: [`Error::PromptNotFound`] when Langfuse has no such prompt version,
-    /// [`Error::ApiDisabled`] without both keys, [`Error::Api`] when Langfuse can't be reached or
-    /// fails, after up to 3 attempts within `LANGFUSE_TIMEOUT`, and [`Error::Cache`] when the
-    /// cache store fails.
+    /// [`Error::ApiDisabled`] without both keys, [`Error::OutsideApplication`] outside the
+    /// application, [`Error::Api`] when Langfuse can't be reached or fails, after up to 3 attempts
+    /// within `LANGFUSE_TIMEOUT`, and [`Error::Cache`] when the cache store fails.
     pub async fn fetch(self) -> Result<Prompt, Error> {
         match (self.fetch_version().await, self.fallback) {
             (Err(error), Some(fallback)) => {
@@ -185,7 +187,7 @@ impl PromptRequest<'_> {
         if let Some(fake) = self.fake {
             return fake.prompt(&self.name, self.selection());
         }
-        let api = self.api.ok_or(Error::ApiDisabled)?;
+        let api = ApiClient::usable(self.api)?;
         let selection = self.selection();
         let ttl = self.cache_ttl.unwrap_or(self.config.prompt_cache_ttl);
         if ttl.is_zero() {

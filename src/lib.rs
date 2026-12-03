@@ -12,7 +12,7 @@ mod provider;
 mod score;
 mod testing;
 
-pub use api::{PromptRequest, PromptSelection, Prompts};
+pub use api::{Api, Project, Projects, PromptRequest, PromptSelection, Prompts};
 pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
 pub use error::Error;
