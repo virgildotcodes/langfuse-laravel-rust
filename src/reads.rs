@@ -1,5 +1,7 @@
 //! What reads from the Langfuse API return, from [`Langfuse::api`](crate::Langfuse::api).
 
+use std::collections::BTreeMap;
+
 use laravel::time::Timestamp;
 use serde::Deserialize;
 use serde_json::Value;
@@ -195,5 +197,282 @@ impl ExperimentRunItem {
     /// group.
     pub fn scores(&self) -> Option<&[Value]> {
         self.scores.as_deref()
+    }
+}
+
+/// An observation as Langfuse recorded it, read with
+/// [`Observations::get_many`](crate::Observations::get_many). The `core` fields are always read.
+/// The others are `None` unless the query reads their
+/// [field group](crate::ObservationsQuery::fields), and also when Langfuse has no value for them.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservationV2 {
+    id: String,
+    trace_id: Option<String>,
+    start_time: Timestamp,
+    end_time: Option<Timestamp>,
+    project_id: String,
+    parent_observation_id: Option<String>,
+    #[serde(rename = "type")]
+    kind: String,
+    is_root_observation: Option<bool>,
+    name: Option<String>,
+    level: Option<String>,
+    status_message: Option<String>,
+    version: Option<String>,
+    environment: Option<String>,
+    bookmarked: Option<bool>,
+    public: Option<bool>,
+    user_id: Option<String>,
+    session_id: Option<String>,
+    completion_start_time: Option<Timestamp>,
+    created_at: Option<Timestamp>,
+    updated_at: Option<Timestamp>,
+    input: Option<String>,
+    output: Option<String>,
+    metadata: Option<Value>,
+    model: Option<String>,
+    internal_model_id: Option<String>,
+    model_parameters: Option<Value>,
+    usage_details: Option<BTreeMap<String, u64>>,
+    cost_details: Option<BTreeMap<String, f64>>,
+    total_cost: Option<f64>,
+    usage_pricing_tier_name: Option<String>,
+    prompt_id: Option<String>,
+    prompt_name: Option<String>,
+    prompt_version: Option<u32>,
+    latency: Option<f64>,
+    time_to_first_token: Option<f64>,
+    model_id: Option<String>,
+    input_price: Option<String>,
+    output_price: Option<String>,
+    total_price: Option<String>,
+    trace_name: Option<String>,
+    tags: Option<Vec<String>>,
+    release: Option<String>,
+}
+
+impl ObservationV2 {
+    /// The observation's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The id of the observation's trace.
+    pub fn trace_id(&self) -> Option<&str> {
+        self.trace_id.as_deref()
+    }
+
+    /// When the observation started.
+    pub fn start_time(&self) -> Timestamp {
+        self.start_time
+    }
+
+    /// When the observation ended, or `None` for one that hasn't.
+    pub fn end_time(&self) -> Option<Timestamp> {
+        self.end_time
+    }
+
+    /// The id of the project the observation belongs to.
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    /// The id of the observation's physical parent, which an observation an SDK marked as a
+    /// root may keep.
+    pub fn parent_observation_id(&self) -> Option<&str> {
+        self.parent_observation_id.as_deref()
+    }
+
+    /// The observation's type, such as `GENERATION`, `SPAN` or `EVENT`.
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// Whether the observation is a root: it has no physical parent, or an SDK marked it as the
+    /// root of its own observations. Read with the `basic` field group.
+    pub fn is_root_observation(&self) -> Option<bool> {
+        self.is_root_observation
+    }
+
+    /// The observation's name, read with the `basic` field group.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The observation's level, `DEBUG`, `DEFAULT`, `WARNING` or `ERROR`, read with the `basic`
+    /// field group.
+    pub fn level(&self) -> Option<&str> {
+        self.level.as_deref()
+    }
+
+    /// The observation's status message, such as its error, read with the `basic` field group.
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
+    /// The observation's version, read with the `basic` field group.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    /// The observation's environment, read with the `basic` field group.
+    pub fn environment(&self) -> Option<&str> {
+        self.environment.as_deref()
+    }
+
+    /// Whether the observation is bookmarked, read with the `basic` field group.
+    pub fn bookmarked(&self) -> Option<bool> {
+        self.bookmarked
+    }
+
+    /// Whether the observation is public, read with the `basic` field group.
+    pub fn public(&self) -> Option<bool> {
+        self.public
+    }
+
+    /// The id of the observation's user, read with the `basic` field group.
+    pub fn user_id(&self) -> Option<&str> {
+        self.user_id.as_deref()
+    }
+
+    /// The id of the observation's session, read with the `basic` field group.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// When the model started its completion, read with the `time` field group.
+    pub fn completion_start_time(&self) -> Option<Timestamp> {
+        self.completion_start_time
+    }
+
+    /// When Langfuse stored the observation, read with the `time` field group.
+    pub fn created_at(&self) -> Option<Timestamp> {
+        self.created_at
+    }
+
+    /// When Langfuse last changed the observation, read with the `time` field group.
+    pub fn updated_at(&self) -> Option<Timestamp> {
+        self.updated_at
+    }
+
+    /// The observation's input exactly as Langfuse stored it, such as JSON text, read with the
+    /// `io` field group.
+    pub fn input(&self) -> Option<&str> {
+        self.input.as_deref()
+    }
+
+    /// The observation's output exactly as Langfuse stored it, such as JSON text, read with the
+    /// `io` field group.
+    pub fn output(&self) -> Option<&str> {
+        self.output.as_deref()
+    }
+
+    /// The observation's metadata, with values over 200 characters cut short unless they're
+    /// [expanded](crate::ObservationsQuery::expand_metadata), read with the `metadata` field group.
+    pub fn metadata(&self) -> Option<&Value> {
+        self.metadata.as_ref()
+    }
+
+    /// The model the observation recorded, read with the `model` field group.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// The id of the Langfuse model the observation's model matched, read with the `model` field
+    /// group.
+    pub fn internal_model_id(&self) -> Option<&str> {
+        self.internal_model_id.as_deref()
+    }
+
+    /// The model's parameters, read with the `model` field group.
+    pub fn model_parameters(&self) -> Option<&Value> {
+        self.model_parameters.as_ref()
+    }
+
+    /// The units the observation used by kind, such as `input` and `output` tokens, read with
+    /// the `usage` field group.
+    pub fn usage_details(&self) -> Option<&BTreeMap<String, u64>> {
+        self.usage_details.as_ref()
+    }
+
+    /// The observation's cost in USD by kind, read with the `usage` field group.
+    pub fn cost_details(&self) -> Option<&BTreeMap<String, f64>> {
+        self.cost_details.as_ref()
+    }
+
+    /// The observation's total cost in USD, read with the `usage` field group.
+    pub fn total_cost(&self) -> Option<f64> {
+        self.total_cost
+    }
+
+    /// The name of the pricing tier the cost was worked out with, read with the `usage` field
+    /// group.
+    pub fn usage_pricing_tier_name(&self) -> Option<&str> {
+        self.usage_pricing_tier_name.as_deref()
+    }
+
+    /// The id of the prompt the observation used, read with the `prompt` field group.
+    pub fn prompt_id(&self) -> Option<&str> {
+        self.prompt_id.as_deref()
+    }
+
+    /// The name of the prompt the observation used, read with the `prompt` field group.
+    pub fn prompt_name(&self) -> Option<&str> {
+        self.prompt_name.as_deref()
+    }
+
+    /// The version of the prompt the observation used, read with the `prompt` field group.
+    pub fn prompt_version(&self) -> Option<u32> {
+        self.prompt_version
+    }
+
+    /// The observation's latency in seconds, read with the `metrics` field group.
+    pub fn latency(&self) -> Option<f64> {
+        self.latency
+    }
+
+    /// The seconds until the model's first token, read with the `metrics` field group.
+    pub fn time_to_first_token(&self) -> Option<f64> {
+        self.time_to_first_token
+    }
+
+    /// The id of the Langfuse model the observation's model matched, read with the `model` field
+    /// group.
+    pub fn model_id(&self) -> Option<&str> {
+        self.model_id.as_deref()
+    }
+
+    /// The matched model's price per input unit in USD, as the exact decimal Langfuse sent, such
+    /// as `"0.0000025"`, read with the `model` field group.
+    pub fn input_price(&self) -> Option<&str> {
+        self.input_price.as_deref()
+    }
+
+    /// The matched model's price per output unit in USD, as the exact decimal Langfuse sent, read
+    /// with the `model` field group.
+    pub fn output_price(&self) -> Option<&str> {
+        self.output_price.as_deref()
+    }
+
+    /// The matched model's total price per unit in USD, as the exact decimal Langfuse sent, read
+    /// with the `model` field group.
+    pub fn total_price(&self) -> Option<&str> {
+        self.total_price.as_deref()
+    }
+
+    /// The name of the observation's trace, read with the `trace_context` field group.
+    pub fn trace_name(&self) -> Option<&str> {
+        self.trace_name.as_deref()
+    }
+
+    /// The tags of the observation's trace, read with the `trace_context` field group.
+    pub fn tags(&self) -> Option<&[String]> {
+        self.tags.as_deref()
+    }
+
+    /// The release of the observation's trace, read with the `trace_context` field group.
+    pub fn release(&self) -> Option<&str> {
+        self.release.as_deref()
     }
 }

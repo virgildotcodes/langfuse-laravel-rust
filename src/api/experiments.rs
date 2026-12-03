@@ -2,7 +2,7 @@ use laravel::time::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{ApiClient, CursorPage};
+use super::{ApiClient, CursorPage, add_to_list};
 use crate::error::Error;
 use crate::reads::{Experiment, ExperimentRunItem};
 
@@ -109,21 +109,21 @@ impl ExperimentsQuery {
     /// Only the experiment with this id. Each call adds an id, reading the experiments with any of
     /// them.
     pub fn id(mut self, id: impl Into<String>) -> Self {
-        add(&mut self.id, id);
+        add_to_list(&mut self.id, id);
         self
     }
 
     /// Only the experiments with this name, which for a dataset run is its run name. Each call adds
     /// a name, reading the experiments with any of them.
     pub fn name(mut self, name: impl Into<String>) -> Self {
-        add(&mut self.name, name);
+        add_to_list(&mut self.name, name);
         self
     }
 
     /// Only the experiments on the dataset with this id. Each call adds a dataset, reading the
     /// experiments on any of them.
     pub fn dataset_id(mut self, dataset_id: impl Into<String>) -> Self {
-        add(&mut self.dataset_id, dataset_id);
+        add_to_list(&mut self.dataset_id, dataset_id);
         self
     }
 
@@ -131,7 +131,7 @@ impl ExperimentsQuery {
     /// `.fields("core").fields("scores")`. Langfuse reads only `core` unless a group is set,
     /// and the groups that aren't read are absent.
     pub fn fields(mut self, group: impl Into<String>) -> Self {
-        add(&mut self.fields, group);
+        add_to_list(&mut self.fields, group);
         self
     }
 
@@ -208,28 +208,28 @@ impl ExperimentItemsQuery {
     /// Only the items of the experiment with this id. Each call adds an experiment, reading the
     /// items of any of them.
     pub fn experiment_id(mut self, experiment_id: impl Into<String>) -> Self {
-        add(&mut self.experiment_id, experiment_id);
+        add_to_list(&mut self.experiment_id, experiment_id);
         self
     }
 
     /// Only the items of the experiments with this name. Each call adds a name, reading the items
     /// of any of them.
     pub fn experiment_name(mut self, experiment_name: impl Into<String>) -> Self {
-        add(&mut self.experiment_name, experiment_name);
+        add_to_list(&mut self.experiment_name, experiment_name);
         self
     }
 
     /// Only the items run for this experiment item id, such as a dataset item's id. Each call adds
     /// an id, reading the items run for any of them.
     pub fn experiment_item_id(mut self, item_id: impl Into<String>) -> Self {
-        add(&mut self.experiment_item_id, item_id);
+        add_to_list(&mut self.experiment_item_id, item_id);
         self
     }
 
     /// Only the items of experiments on the dataset with this id. Each call adds a dataset,
     /// reading the items of experiments on any of them.
     pub fn dataset_id(mut self, dataset_id: impl Into<String>) -> Self {
-        add(&mut self.dataset_id, dataset_id);
+        add_to_list(&mut self.dataset_id, dataset_id);
         self
     }
 
@@ -238,7 +238,7 @@ impl ExperimentItemsQuery {
     /// `.fields("core").fields("io")`. Langfuse reads `core` and `dataset` unless a group is set,
     /// and the groups that aren't read are absent.
     pub fn fields(mut self, group: impl Into<String>) -> Self {
-        add(&mut self.fields, group);
+        add_to_list(&mut self.fields, group);
         self
     }
 
@@ -266,18 +266,5 @@ impl ExperimentItemsQuery {
     pub fn filter(mut self, conditions: Value) -> Self {
         self.filter = Some(conditions.to_string());
         self
-    }
-}
-
-/// Adds `value` to the comma-separated list in `list`, as Langfuse takes several values of one
-/// selector.
-fn add(list: &mut Option<String>, value: impl Into<String>) {
-    let value = value.into();
-    match list {
-        Some(list) => {
-            list.push(',');
-            list.push_str(&value);
-        }
-        None => *list = Some(value),
     }
 }

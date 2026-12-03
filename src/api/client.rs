@@ -63,6 +63,15 @@ impl ApiClient {
             .retry_when(|error, _attempt| is_transient(error))
     }
 
+    /// A `GET` request like [`get`](Self::get)'s for a read Langfuse may take long to answer,
+    /// with each attempt and all of them together limited to `LANGFUSE_TIMEOUT` or `at_least`,
+    /// whichever is longer.
+    pub(crate) fn get_with_timeout(&self, path: &str, at_least: Duration) -> PendingRequest {
+        let timeout = self.timeout.max(at_least);
+        // Both limits are raised, as an attempt waits for the shorter of the two.
+        self.get(path).timeout(timeout).total_timeout(timeout)
+    }
+
     /// A `POST` request to `path` under the base URL, sent once within `LANGFUSE_TIMEOUT`, that
     /// fails for a response outside `2xx`.
     pub(crate) fn post(&self, path: &str) -> PendingRequest {

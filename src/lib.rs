@@ -17,7 +17,8 @@ mod testing;
 
 pub use api::{
     Api, CursorPage, DatasetItemsRequest, DatasetPageRequest, DatasetRequest, Datasets, ExperimentItemsQuery,
-    Experiments, ExperimentsQuery, Page, Project, Projects, PromptRequest, PromptSelection, Prompts,
+    Experiments, ExperimentsQuery, Observations, ObservationsQuery, Page, Project, Projects, PromptRequest,
+    PromptSelection, Prompts,
 };
 pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
@@ -33,6 +34,6 @@ pub use observation::{
 };
 pub use prompts::{ChatEntry, ChatMessage, ChatPrompt, NewPrompt, Prompt, TextPrompt};
 pub use provider::LangfuseServiceProvider;
-pub use reads::{Experiment, ExperimentRunItem};
+pub use reads::{Experiment, ExperimentRunItem, ObservationV2};
 pub use score::{Score, ScoreValue};
 pub use testing::RecordedObservation;
