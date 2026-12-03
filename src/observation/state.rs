@@ -495,8 +495,9 @@ impl Observation<Generation> {
         self.update(|state| state.details.model.completion_start_time = Some(time));
     }
 
-    /// Links the generation to the prompt version it used, replacing any earlier link. A
-    /// [fallback](Prompt::is_fallback) isn't linked, as it has no version in Langfuse.
+    /// Links the generation to the prompt version it used, replacing any earlier link. Langfuse
+    /// keeps the link only for generations: an embedding sends it, but Langfuse doesn't link it.
+    /// A [fallback](Prompt::is_fallback) isn't linked, as it has no version in Langfuse.
     pub fn prompt(&self, prompt: &Prompt) {
         self.update(|state| state.details.model.link_prompt(prompt));
     }

@@ -164,7 +164,9 @@ impl ObservationBuilder<'_, Generation> {
     }
 
     /// Links the generation to the prompt version it uses, so Langfuse shows the generations of
-    /// each version. A [fallback](Prompt::is_fallback) isn't linked, as it has no version there.
+    /// each version. Langfuse keeps the link only for generations: an embedding sends it, but
+    /// Langfuse doesn't link it. A [fallback](Prompt::is_fallback) isn't linked, as it has no
+    /// version there.
     pub fn prompt(mut self, prompt: &Prompt) -> Self {
         self.details.model.link_prompt(prompt);
         self
