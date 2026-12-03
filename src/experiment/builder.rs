@@ -15,6 +15,9 @@ use crate::datasets::DatasetSnapshot;
 use crate::error::Error;
 use crate::observation::payload;
 
+/// How many items run at once unless set otherwise, as in the official SDKs.
+const DEFAULT_MAX_CONCURRENCY: usize = 50;
+
 /// What a task returns for an item: its output as JSON, or its error's message.
 type TaskFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 
@@ -43,6 +46,7 @@ struct Settings {
     experiment_id: Option<String>,
     items: Vec<ExperimentItem>,
     dataset: Option<Arc<DatasetSource>>,
+    max_concurrency: usize,
 }
 
 /// The task an experiment runs on each item, set with [`ExperimentBuilder::task`].
@@ -72,6 +76,7 @@ impl<'a> ExperimentBuilder<'a> {
                 experiment_id: None,
                 items: Vec::new(),
                 dataset: None,
+                max_concurrency: DEFAULT_MAX_CONCURRENCY,
             },
             task: (),
             source: PhantomData,
@@ -169,6 +174,13 @@ impl<T, S> ExperimentBuilder<'_, T, S> {
         self
     }
 
+    /// How many items run at once, 50 unless set. Items start in order as earlier ones finish,
+    /// and their results keep the order they were given in.
+    pub fn max_concurrency(mut self, limit: usize) -> Self {
+        self.settings.max_concurrency = limit;
+        self
+    }
+
     /// The id Langfuse groups the run's items under. It defaults to a random one, or for a
     /// dataset's items to one derived from the project, the dataset and the run name.
     pub fn experiment_id(mut self, experiment_id: impl Into<String>) -> Self {
@@ -178,8 +190,8 @@ impl<T, S> ExperimentBuilder<'_, T, S> {
 }
 
 impl<'a, S> ExperimentBuilder<'a, ExperimentTask<'a>, S> {
-    /// Runs the task on every item, up to 50 at once, each in a trace of its own, and returns
-    /// once the items' observations are sent to Langfuse.
+    /// Runs the task on every item, up to [`max_concurrency`](Self::max_concurrency) at once,
+    /// each in a trace of its own, and returns once the items' observations are sent to Langfuse.
     ///
     /// Each item is recorded as an `experiment-item-run` observation with its input and output,
     /// and a nested `experiment-item-task` observation the task runs inside, which observations
@@ -201,9 +213,15 @@ impl<'a, S> ExperimentBuilder<'a, ExperimentTask<'a>, S> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidExperiment`] when the experiment id is blank, before any item runs.
+    /// [`Error::InvalidExperiment`] when the experiment id is blank or the maximum concurrency is
+    /// 0, before any item runs.
     pub async fn run(self) -> Result<ExperimentResult, Error> {
         let settings = self.settings;
+        if settings.max_concurrency == 0 {
+            return Err(Error::InvalidExperiment(
+                "its maximum concurrency is 0, but at least 1 item must run at once".to_owned(),
+            ));
+        }
         let explicit_id = runner::explicit_id(settings.experiment_id)?;
         let project_id = runner::project_id(self.langfuse).await;
         let run_name = settings
@@ -221,6 +239,7 @@ impl<'a, S> ExperimentBuilder<'a, ExperimentTask<'a>, S> {
             name: settings.name,
             description: settings.description,
             metadata: settings.metadata,
+            max_concurrency: settings.max_concurrency,
             task: self.task,
         };
         Ok(experiment.run(settings.items).await)

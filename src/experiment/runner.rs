@@ -12,9 +12,6 @@ use crate::client::Langfuse;
 use crate::error::Error;
 use crate::observation::ObservationBuilder;
 
-/// How many items run at once.
-const MAX_CONCURRENCY: usize = 50;
-
 /// Why an item without input fails.
 const NO_INPUT: &str = "the experiment item has no input";
 
@@ -27,6 +24,7 @@ pub(super) struct Experiment<'a> {
     pub(super) run_name: String,
     pub(super) description: Option<String>,
     pub(super) metadata: Map<String, Value>,
+    pub(super) max_concurrency: usize,
     pub(super) task: ExperimentTask<'a>,
 }
 
@@ -103,7 +101,7 @@ impl Experiment<'_> {
         let experiment = &self;
         let Ok(outcomes) = laravel::task::map(
             items.into_iter().enumerate(),
-            MAX_CONCURRENCY,
+            self.max_concurrency,
             |(index, item)| async move { Ok::<_, Infallible>(experiment.item(index, item).await) },
         )
         .await;

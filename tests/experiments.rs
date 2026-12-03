@@ -1,6 +1,8 @@
 mod support;
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use langfuse::{
     DatasetSnapshot, Error, ExperimentItem, ExperimentResult, Langfuse, LangfuseServiceProvider, TraceCarrier,
@@ -1217,4 +1219,156 @@ async fn the_run_and_task_record_the_experiment_run_metadata() {
         assert_eq!(metadata("dataset_item_id"), Some("item-1"), "{name}");
         assert_eq!(metadata("region"), Some("europe"), "{name}");
     }
+}
+
+#[laravel::test]
+async fn exactly_the_maximum_items_run_at_once() {
+    let stub = Stub::start();
+    let (in_flight, peak, entered) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let (open, gate) = tokio::sync::watch::channel(false);
+
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
+        let experiment = langfuse
+            .experiment("capitals")
+            .max_concurrency(2)
+            .on_items((0..5).map(ExperimentItem::new))
+            .task(|item| {
+                let mut gate = gate.clone();
+                let (in_flight, peak, entered, open) = (&in_flight, &peak, &entered, &open);
+                async move {
+                    peak.fetch_max(in_flight.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    if entered.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                        open.send_replace(true);
+                    }
+                    gate.wait_for(|open| *open).await.unwrap();
+                    tokio::task::yield_now().await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<_, Error>(item.input)
+                }
+            })
+            .run();
+        let result = tokio::time::timeout(Duration::from_secs(5), experiment)
+            .await
+            .expect("fewer than 2 items ran at once")
+            .unwrap();
+
+        assert_eq!(result.items().len(), 5);
+    })
+    .await;
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+}
+
+#[laravel::test]
+async fn results_keep_the_input_order() {
+    let stub = Stub::start();
+    let finished = Mutex::new(Vec::new());
+
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
+        let result = langfuse
+            .experiment("countdown")
+            .on_items((0..4_u64).map(ExperimentItem::new))
+            .task(|item| {
+                let finished = &finished;
+                async move {
+                    let index = item.input.as_u64().unwrap();
+                    tokio::time::sleep(Duration::from_millis(40 - 10 * index)).await;
+                    finished.lock().unwrap().push(index);
+                    Ok::<_, Error>(index)
+                }
+            })
+            .run()
+            .await
+            .unwrap();
+
+        let outputs: Vec<(usize, &Value)> = result
+            .items()
+            .iter()
+            .map(|item| (item.index(), item.output()))
+            .collect();
+        assert_eq!(
+            outputs,
+            [(0, &json!(0)), (1, &json!(1)), (2, &json!(2)), (3, &json!(3))]
+        );
+    })
+    .await;
+    assert_eq!(*finished.lock().unwrap(), [3, 2, 1, 0]);
+}
+
+#[laravel::test]
+async fn a_zero_concurrency_is_rejected() {
+    let stub = Stub::start();
+    let calls = AtomicUsize::new(0);
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let http = answer_projects(PROJECT_ID);
+        let result = langfuse
+            .experiment("capitals")
+            .max_concurrency(0)
+            .on_items([ExperimentItem::new("France")])
+            .task(|item| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                capital(item)
+            })
+            .run()
+            .await;
+
+        assert!(matches!(result, Err(Error::InvalidExperiment(_))), "{result:?}");
+        assert_eq!(project_lookups(&http), 0);
+        langfuse.flush().await;
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(stub.requests().is_empty());
+}
+
+#[laravel::test]
+async fn dropping_the_run_cancels_in_flight_items() {
+    let stub = Stub::start();
+    let started = AtomicUsize::new(0);
+
+    in_experiment_app(exporting_to(&stub), async |_, langfuse| {
+        let experiment = langfuse
+            .experiment("capitals")
+            .max_concurrency(2)
+            .on_items([
+                ExperimentItem::new("France"),
+                ExperimentItem::new("Japan"),
+                ExperimentItem::new("Peru"),
+            ])
+            .task(|_| {
+                started.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<Result<Value, Error>>()
+            })
+            .run();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), experiment)
+                .await
+                .is_err()
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        langfuse.flush().await;
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    assert_eq!(spans.len(), 4);
+    for span in &spans {
+        assert_eq!(
+            attribute(span, "langfuse.observation.level"),
+            Some("WARNING"),
+            "{}",
+            span.name
+        );
+        assert_eq!(
+            attribute(span, "langfuse.observation.status_message"),
+            Some("cancelled"),
+            "{}",
+            span.name
+        );
+    }
+    let mut names: Vec<&str> = spans.iter().map(|span| span.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, [RUN, RUN, TASK, TASK]);
 }
