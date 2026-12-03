@@ -381,3 +381,35 @@ async fn each_attribute_is_sent_once() {
         .and_then(|attribute| attribute.value.as_ref()?.value.as_ref());
     assert_eq!(public, Some(&Value::BoolValue(true)));
 }
+
+#[laravel::test]
+async fn events_and_handle_children_pick_up_later_propagation() {
+    let stub = Stub::start();
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    let _ = langfuse
+        .agent("support")
+        .run(async |agent| {
+            let lookup = langfuse.tool("lookup").start();
+            langfuse
+                .propagate(TraceAttributes::new().session_id("s2"), async {
+                    agent.event("cache miss", ());
+                    lookup.child(langfuse.tool("search")).end();
+                })
+                .await;
+            lookup.end();
+            Ok::<_, Error>(())
+        })
+        .await;
+    langfuse.flush().await;
+
+    let spans = exported_spans(&stub);
+    let (agent, lookup) = (named(&spans, "support"), named(&spans, "lookup"));
+    let (event, search) = (named(&spans, "cache miss"), named(&spans, "search"));
+    assert_eq!(event.parent_span_id, agent.span_id);
+    assert_eq!(search.parent_span_id, lookup.span_id);
+    assert_eq!(attribute(event, "session.id"), Some("s2"));
+    assert_eq!(attribute(search, "session.id"), Some("s2"));
+    assert_eq!(attribute(lookup, "session.id"), None);
+}

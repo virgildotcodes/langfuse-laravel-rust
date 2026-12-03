@@ -76,12 +76,6 @@ impl Details {
         }
     }
 
-    pub(crate) fn add_metadata(&mut self, key: String, value: impl Serialize) {
-        if let Some(value) = payload(value) {
-            self.metadata.insert(key, value);
-        }
-    }
-
     pub(crate) fn add_trace_attributes(&mut self, attributes: TraceAttributes) {
         self.trace = std::mem::take(&mut self.trace).merge(attributes);
     }
@@ -120,7 +114,7 @@ impl Ending {
 #[derive(Debug, Default)]
 pub(crate) struct Model {
     pub(crate) name: Option<String>,
-    parameters: Option<Map<String, Value>>,
+    pub(crate) parameters: Option<Map<String, Value>>,
     usage: Option<BTreeMap<String, u64>>,
     cost: Option<BTreeMap<String, f64>>,
     completion_start_time: Option<SystemTime>,
@@ -161,14 +155,6 @@ impl Model {
         }
         self.prompt = Some((prompt.name().to_owned(), prompt.version()));
     }
-
-    pub(crate) fn set_parameters(&mut self, parameters: impl Serialize) {
-        match payload(parameters) {
-            Some(Value::Object(parameters)) => self.parameters = Some(parameters),
-            Some(_) => tracing::warn!(target: "langfuse", "model parameters must be a JSON object"),
-            None => {}
-        }
-    }
 }
 
 impl<T> Observation<T> {
@@ -204,8 +190,12 @@ impl<T> Observation<T> {
     /// Adds a metadata value, replacing any earlier one for `key`. Strings are sent as they are
     /// and other values as JSON.
     pub fn metadata(&self, key: impl Into<String>, value: impl Serialize) {
-        let key = key.into();
-        self.update(|state| state.details.add_metadata(key, value));
+        if let Some(value) = payload(value) {
+            let key = key.into();
+            self.update(|state| {
+                state.details.metadata.insert(key, value);
+            });
+        }
     }
 
     /// Sets trace attributes on this observation only, on top of the propagated ones and any set
@@ -243,10 +233,12 @@ impl<T> Observation<T> {
     }
 
     /// Records that something happened, such as a cache miss, as a child of this observation.
+    /// Inside this observation's trace, it carries the trace attributes propagated where it's
+    /// recorded, too.
     pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
         event(
             || self.ingestion.clone(),
-            self.scope(),
+            self.child_scope(),
             Details::new(Kind::Event, name.into()),
             input,
         );
@@ -255,6 +247,12 @@ impl<T> Observation<T> {
     /// The scope observations started inside this one nest under.
     pub(crate) fn scope(&self) -> Scope {
         self.scope.clone()
+    }
+
+    /// The scope an observation started now as this one's child nests in: this observation's,
+    /// with the attributes propagated where the current task runs in its trace.
+    pub(crate) fn child_scope(&self) -> Scope {
+        self.scope().with_current_propagation()
     }
 
     fn ids(&self) -> Parent {
@@ -442,7 +440,9 @@ impl Observation<Generation> {
     /// Records the parameters the model was called with, such as `json!({"temperature": 0.2})`.
     /// They must serialize to a JSON object.
     pub fn model_parameters(&self, parameters: impl Serialize) {
-        self.update(|state| state.details.model.set_parameters(parameters));
+        if let Some(parameters) = model_parameters(parameters) {
+            self.update(|state| state.details.model.parameters = Some(parameters));
+        }
     }
 
     /// Records the units the call used under Langfuse's usage keys, such as
@@ -484,6 +484,17 @@ fn iso_8601(time: SystemTime) -> Option<String> {
         .inspect_err(|error| tracing::warn!(target: "langfuse", "a completion start time is out of range: {error}"))
         .ok()
         .map(|time| format!("{time:.3}"))
+}
+
+/// `parameters` as the JSON object model parameters must be, or `None` with a warning.
+pub(crate) fn model_parameters(parameters: impl Serialize) -> Option<Map<String, Value>> {
+    match payload(parameters)? {
+        Value::Object(parameters) => Some(parameters),
+        _ => {
+            tracing::warn!(target: "langfuse", "model parameters must be a JSON object");
+            None
+        }
+    }
 }
 
 /// `value` as JSON, or `None` with a warning when it can't be represented as JSON.

@@ -42,6 +42,19 @@ impl Scope {
         CURRENT.scope(self, future).await
     }
 
+    /// This scope with the attributes the current task's scope propagates on top, when the current
+    /// task runs in the same trace, such as inside a `propagate` block entered after this scope's
+    /// observation opened. Its parent stays the same.
+    pub(crate) fn with_current_propagation(self) -> Self {
+        let current = Self::current();
+        match (self.parent, current.parent) {
+            (Some(own), Some(theirs)) if own.trace_id == theirs.trace_id => {
+                self.propagating(Arc::unwrap_or_clone(current.attributes))
+            }
+            _ => self,
+        }
+    }
+
     /// This scope with `attributes` propagated on top of the ones it already propagates.
     pub(crate) fn propagating(self, attributes: TraceAttributes) -> Self {
         Self {

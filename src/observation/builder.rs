@@ -9,7 +9,7 @@ use super::attributes::TraceAttributes;
 use super::handle::ObservationHandle;
 use super::kind::{Generation, Kind};
 use super::scope::{Scope, TraceCarrier};
-use super::state::{Details, Ending, Observation, payload};
+use super::state::{Details, Ending, Observation, model_parameters, payload};
 use crate::client::Langfuse;
 use crate::prompts::Prompt;
 
@@ -46,7 +46,9 @@ impl<'a, T> ObservationBuilder<'a, T> {
     /// and other values as JSON, such as `"pro"` as `pro` and `json!({"daily": 10})` as
     /// `{"daily":10}`.
     pub fn metadata(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
-        self.details.add_metadata(key.into(), value);
+        if let Some(value) = payload(value) {
+            self.details.metadata.insert(key.into(), value);
+        }
         self
     }
 
@@ -87,7 +89,7 @@ impl<'a, T> ObservationBuilder<'a, T> {
     /// unchanged; recording it never fails the work.
     pub async fn run<R, E: Display>(self, work: impl AsyncFnOnce(&Observation<T>) -> Result<R, E>) -> Result<R, E> {
         let observation = self.open("cancelled");
-        let result = observation.scope().enter(work(&observation)).await;
+        let result = observation.scope().enter(async { work(&observation).await }).await;
         observation.end(match &result {
             Ok(_) => Ending::Finished,
             Err(error) => Ending::Failed(error.to_string()),
@@ -137,7 +139,9 @@ impl ObservationBuilder<'_, Generation> {
     /// Records the parameters the model is called with, such as `json!({"temperature": 0.2})`.
     /// They must serialize to a JSON object.
     pub fn model_parameters(mut self, parameters: impl Serialize) -> Self {
-        self.details.model.set_parameters(parameters);
+        if let Some(parameters) = model_parameters(parameters) {
+            self.details.model.parameters = Some(parameters);
+        }
         self
     }
 
