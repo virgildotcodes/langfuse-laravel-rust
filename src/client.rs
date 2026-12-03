@@ -193,8 +193,10 @@ impl Langfuse {
     /// `langfuse.score(Score::boolean("thumbs up", true).trace(trace_id))`.
     ///
     /// Scores Langfuse wouldn't accept, such as one without a target, are dropped with an error
-    /// log. Scores of traces sampled out by `LANGFUSE_SAMPLE_RATE` are dropped too, decided from
-    /// the trace id as for the trace's observations; scores of sessions are always sent.
+    /// log. Scores of traces sampled out by `LANGFUSE_SAMPLE_RATE` are dropped too: inside an
+    /// observation of the trace, as that trace decided, such as in a job continuing it, and
+    /// otherwise from the trace id as for the trace's observations. Scores of sessions and dataset
+    /// runs are always sent.
     pub fn score(&self, score: Score) {
         let Some(score) = score.validated() else {
             return;

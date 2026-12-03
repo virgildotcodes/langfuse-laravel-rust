@@ -299,13 +299,44 @@ async fn a_failing_mask_redacts_the_whole_payload() {
         string_attribute(attributes, "langfuse.observation.input"),
         Some(r#""<fully masked due to failed mask function>""#)
     );
+    assert_eq!(string_attribute(attributes, "langfuse.observation.metadata"), None);
     assert_eq!(
-        string_attribute(attributes, "langfuse.observation.metadata"),
+        string_attribute(attributes, "langfuse.observation.metadata.masked"),
         Some(MASK_FALLBACK)
     );
     assert_eq!(
         string_attribute(attributes, "langfuse.observation.output"),
         Some(r#""charged""#)
+    );
+    assert!(!format!("{attributes:?}").contains("4111"));
+}
+
+#[laravel::test]
+async fn a_failing_mask_keeps_trace_metadata_parseable() {
+    let stub = Stub::start();
+    let provider = LangfuseServiceProvider::default().mask(|value| {
+        assert!(
+            !value.to_string().contains("4111"),
+            "the mask can't handle card numbers"
+        );
+        value
+    });
+    let app = exporting_with(&stub, provider).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    langfuse
+        .span("checkout")
+        .trace_attributes(TraceAttributes::new().metadata("card", "4111 1111 1111 1111"))
+        .run_infallible(async |_| ())
+        .await;
+    langfuse.flush().await;
+
+    let spans = exported_spans(&stub);
+    let attributes = &named(&spans, "checkout").attributes;
+    assert_eq!(string_attribute(attributes, "langfuse.trace.metadata"), None);
+    assert_eq!(
+        string_attribute(attributes, "langfuse.trace.metadata.masked"),
+        Some(MASK_FALLBACK)
     );
     assert!(!format!("{attributes:?}").contains("4111"));
 }

@@ -22,5 +22,5 @@ pub use observation::{
 };
 pub use prompts::{ChatEntry, ChatMessage, ChatPrompt, NewPrompt, Prompt, TextPrompt};
 pub use provider::LangfuseServiceProvider;
-pub use score::Score;
+pub use score::{Score, ScoreValue};
 pub use testing::RecordedObservation;

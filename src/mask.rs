@@ -2,7 +2,7 @@ use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// What a payload is replaced with when the mask panics, as the official SDKs replace it.
 const FALLBACK: &str = "<fully masked due to failed mask function>";
@@ -28,6 +28,15 @@ impl Mask {
             tracing::warn!(target: "langfuse", "the mask function panicked, so the whole payload is masked");
             Value::String(FALLBACK.to_owned())
         })
+    }
+
+    /// `metadata` as the mask rewrites it, kept an object for Langfuse's metadata fields: anything
+    /// else the mask returns, such as the fallback, is kept under `masked`.
+    pub(crate) fn apply_to_metadata(&self, metadata: Map<String, Value>) -> Map<String, Value> {
+        match self.apply(Value::Object(metadata)) {
+            Value::Object(metadata) => metadata,
+            masked => Map::from_iter([("masked".to_owned(), masked)]),
+        }
     }
 }
 
