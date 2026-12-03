@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod host;
+pub mod logs;
 pub mod openapi;
 pub mod stub;
 

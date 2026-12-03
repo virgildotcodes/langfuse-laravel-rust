@@ -239,6 +239,96 @@ async fn partially_accepted_batches_are_reported_not_retried() {
 }
 
 #[laravel::test]
+async fn a_success_without_a_json_acknowledgement_counts_as_failed() {
+    let stub =
+        Stub::responding([Response::status(200).body("text/html", "<html><body>Sign in to continue</body></html>")]);
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    langfuse.score(Score::numeric("helpfulness", 0.9).trace(TRACE_ID));
+    langfuse.score(Score::categorical("outcome", "resolved").trace(TRACE_ID));
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.scores,
+        Delivery {
+            sent: 0,
+            failed: 2,
+            rejected: 0
+        }
+    );
+    assert_eq!(score_requests(&stub).len(), 1);
+}
+
+#[laravel::test]
+async fn a_partial_result_is_honoured_whatever_the_success_status() {
+    let stub = Stub::responding([Response::status(200).body(
+        "application/json",
+        r#"{"accepted":1,"rejected":1,"errors":[{"message":"score config mismatch"}]}"#,
+    )]);
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    langfuse.score(Score::numeric("helpfulness", 0.9).trace(TRACE_ID));
+    langfuse.score(Score::categorical("outcome", "resolved").trace(TRACE_ID));
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.scores,
+        Delivery {
+            sent: 1,
+            failed: 0,
+            rejected: 1
+        }
+    );
+    assert_eq!(score_requests(&stub).len(), 1);
+}
+
+#[laravel::test]
+async fn a_non_object_json_acknowledgement_accepts_every_score() {
+    let stub = Stub::responding([Response::status(200).body("application/json", r#""ok""#)]);
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    langfuse.score(Score::numeric("helpfulness", 0.9).trace(TRACE_ID));
+    langfuse.score(Score::categorical("outcome", "resolved").trace(TRACE_ID));
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.scores,
+        Delivery {
+            sent: 2,
+            failed: 0,
+            rejected: 0
+        }
+    );
+    assert_eq!(score_requests(&stub).len(), 1);
+}
+
+#[laravel::test]
+async fn partial_results_with_unexpected_errors_are_still_counted() {
+    let stub = Stub::responding([
+        Response::status(207).body("application/json", r#"{"accepted":1,"rejected":1,"errors":[{}]}"#)
+    ]);
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    langfuse.score(Score::numeric("helpfulness", 0.9).trace(TRACE_ID));
+    langfuse.score(Score::categorical("outcome", "resolved").trace(TRACE_ID));
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.scores,
+        Delivery {
+            sent: 1,
+            failed: 0,
+            rejected: 1
+        }
+    );
+    assert_eq!(score_requests(&stub).len(), 1);
+}
+
+#[laravel::test]
 async fn invalid_scores_are_dropped() {
     let stub = Stub::start();
     let app = exporting_to(&stub).create();

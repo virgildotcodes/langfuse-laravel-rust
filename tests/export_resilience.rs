@@ -5,8 +5,8 @@ use std::time::Duration;
 use langfuse::{Delivery, Error, Langfuse};
 use opentelemetry_proto::tonic::collector::trace::v1::{ExportTracePartialSuccess, ExportTraceServiceResponse};
 use prost::Message;
-use support::exporting_to;
 use support::stub::{Request, Response, Stub};
+use support::{exporting_to, logs};
 
 /// Roughly the most an export request may carry before it's split.
 const REQUEST_LIMIT: usize = 4_000_000;
@@ -101,6 +101,113 @@ async fn partial_success_is_reported_not_retried() {
     let requests = stub.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(span_names(&requests[0]), ["valid", "invalid"]);
+}
+
+#[laravel::test]
+async fn an_undecodable_protobuf_acknowledgement_counts_as_failed() {
+    let partial_success = ExportTraceServiceResponse {
+        partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans: 1,
+            error_message: "one observation is invalid".to_owned(),
+        }),
+    };
+    let mut truncated = partial_success.encode_to_vec();
+    truncated.pop();
+    let stub = Stub::responding([Response::status(200).body("application/x-protobuf", truncated)]);
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    finish_span(&langfuse, "lookup", "question".to_owned()).await;
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.observations,
+        Delivery {
+            sent: 0,
+            failed: 1,
+            rejected: 0
+        }
+    );
+    assert_eq!(stub.requests().len(), 1);
+}
+
+#[laravel::test]
+async fn a_differently_cased_protobuf_content_type_is_decoded() {
+    let partial_success = ExportTraceServiceResponse {
+        partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans: 1,
+            error_message: "one observation is invalid".to_owned(),
+        }),
+    };
+    let stub =
+        Stub::responding([Response::status(200).body("Application/X-Protobuf", partial_success.encode_to_vec())]);
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    finish_span(&langfuse, "valid", "question".to_owned()).await;
+    finish_span(&langfuse, "invalid", "question".to_owned()).await;
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.observations,
+        Delivery {
+            sent: 1,
+            failed: 0,
+            rejected: 1
+        }
+    );
+}
+
+#[laravel::test]
+async fn a_partial_success_warning_without_rejections_is_logged() {
+    const REASON: &str = "observation timestamps were adjusted for a skewed clock";
+    logs::capture();
+    let warning = ExportTraceServiceResponse {
+        partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans: 0,
+            error_message: REASON.to_owned(),
+        }),
+    };
+    let stub = Stub::responding([Response::status(200).body("application/x-protobuf", warning.encode_to_vec())]);
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    finish_span(&langfuse, "lookup", "question".to_owned()).await;
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.observations,
+        Delivery {
+            sent: 1,
+            failed: 0,
+            rejected: 0
+        }
+    );
+    let warnings = logs::warnings();
+    assert!(
+        warnings.iter().any(|warning| warning.contains(REASON)),
+        "expected a warning with {REASON:?}, got {warnings:?}"
+    );
+}
+
+#[laravel::test]
+async fn an_empty_protobuf_acknowledgement_is_accepted() {
+    let stub = Stub::responding([Response::status(200).body("application/x-protobuf", Vec::new())]);
+    let app = exporting_to(&stub).create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    finish_span(&langfuse, "lookup", "question".to_owned()).await;
+    let report = langfuse.flush().await;
+
+    assert_eq!(
+        report.observations,
+        Delivery {
+            sent: 1,
+            failed: 0,
+            rejected: 0
+        }
+    );
+    assert_eq!(stub.requests().len(), 1);
 }
 
 #[laravel::test]

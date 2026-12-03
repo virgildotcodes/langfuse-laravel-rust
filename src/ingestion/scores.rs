@@ -192,7 +192,7 @@ impl Worker {
         self.backlog.release(scores.len());
         for batch in batches(scores) {
             let scores = batch.scores;
-            match self.transport.send_scores(batch.json, scores) {
+            match self.transport.send_scores(batch.json) {
                 Ok(accepted) => {
                     let rejected = accepted.rejected.min(scores);
                     if rejected > 0 {
