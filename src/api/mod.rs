@@ -1,8 +1,12 @@
 mod client;
+mod datasets;
+mod page;
 mod projects;
 mod prompts;
 
 pub(crate) use client::ApiClient;
+pub use datasets::{DatasetPageRequest, Datasets};
+pub use page::Page;
 pub use projects::{Project, Projects};
 pub use prompts::{PromptRequest, PromptSelection, Prompts};
 

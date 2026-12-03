@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
-use crate::api::{Api, ApiClient, Project, Prompts};
+use crate::api::{Api, ApiClient, Datasets, Project, Prompts};
 use crate::config::{LangfuseConfig, TraceLink};
 use crate::error::Error;
 use crate::ingestion::{FlushReport, Ingestion};
@@ -216,6 +216,14 @@ impl Langfuse {
     /// request, command or job.
     pub fn prompts(&self) -> Prompts<'_> {
         Prompts::new(self.api.as_ref(), &self.config, self.fake.as_ref())
+    }
+
+    /// Langfuse's datasets, such as
+    /// `langfuse.datasets().create(NewDataset::new("support-qa")).await?`. Like
+    /// [`prompts`](Self::prompts), it needs both keys and the application's context, such as a
+    /// request, command or job.
+    pub fn datasets(&self) -> Datasets<'_> {
+        Datasets::new(self.api.as_ref())
     }
 
     /// Reads from the Langfuse API, such as `langfuse.api().projects().get().await?`. Like

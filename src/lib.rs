@@ -3,6 +3,7 @@
 mod api;
 mod client;
 mod config;
+mod datasets;
 mod error;
 mod ingestion;
 mod mask;
@@ -12,9 +13,10 @@ mod provider;
 mod score;
 mod testing;
 
-pub use api::{Api, Project, Projects, PromptRequest, PromptSelection, Prompts};
+pub use api::{Api, DatasetPageRequest, Datasets, Page, Project, Projects, PromptRequest, PromptSelection, Prompts};
 pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
+pub use datasets::{Dataset, NewDataset};
 pub use error::Error;
 pub use ingestion::{Delivery, FlushReport};
 pub use observation::{
