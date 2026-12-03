@@ -53,6 +53,12 @@ impl LangfuseSpanExporter {
                         "Langfuse rejected {rejected} of {observations} observations: {}",
                         accepted.reason
                     );
+                } else if !accepted.reason.is_empty() {
+                    tracing::warn!(
+                        target: "langfuse",
+                        "Langfuse accepted {observations} observations with a warning: {}",
+                        accepted.reason
+                    );
                 }
                 self.tally.sent(observations - rejected);
                 self.tally.rejected(rejected);

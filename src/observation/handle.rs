@@ -23,9 +23,10 @@ impl<T> ObservationHandle<T> {
     }
 
     /// Starts `child` as a child of this observation, whatever observation the current task runs
-    /// inside, such as `handle.child(langfuse.tool("search"))`.
+    /// inside, such as `handle.child(langfuse.tool("search"))`. Inside this observation's trace,
+    /// it carries the trace attributes propagated where it starts, too.
     pub fn child<C>(&self, child: ObservationBuilder<'_, C>) -> ObservationHandle<C> {
-        child.under(self.observation.scope()).start()
+        child.under(self.observation.child_scope()).start()
     }
 }
 

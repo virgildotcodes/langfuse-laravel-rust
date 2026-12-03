@@ -29,6 +29,9 @@ use transport::Transport;
 /// The OTel default queue size, raised when needed so a whole batch always fits.
 const QUEUE_SIZE: usize = 2048;
 
+/// The attribute Langfuse reads an observation's environment from.
+const ENVIRONMENT: &str = "langfuse.environment";
+
 /// How long shutting down waits for observations and scores to be sent, together.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -43,6 +46,8 @@ pub(crate) struct Ingestion {
     /// The environment scores are recorded in.
     environment: String,
     sink: Sink,
+    /// Whether it has shut down, after which nothing more is sent or recorded.
+    stopped: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -67,8 +72,6 @@ struct Workers {
     /// How far the exporter has got through the observations queued, which a flush waits for.
     progress: Arc<Progress>,
     scores: Scores,
-    /// Whether it has shut down, after which nothing more is sent.
-    stopped: AtomicBool,
 }
 
 impl Ingestion {
@@ -91,6 +94,7 @@ impl Ingestion {
             mask,
             environment: config.environment.clone(),
             sink,
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -98,8 +102,21 @@ impl Ingestion {
         &self.mask
     }
 
+    /// Exports `span` with the environment and release, unless it has an environment of its own,
+    /// such as an experiment's, which Langfuse reads instead.
     pub(crate) fn export(&self, mut span: SpanData) {
-        span.attributes.extend(self.deployment.iter().cloned());
+        if self.is_stopped() {
+            return;
+        }
+        let has_environment = span
+            .attributes
+            .iter()
+            .any(|attribute| attribute.key.as_str() == ENVIRONMENT);
+        let deployment = self
+            .deployment
+            .iter()
+            .filter(|attribute| !(has_environment && attribute.key.as_str() == ENVIRONMENT));
+        span.attributes.extend(deployment.cloned());
         match &self.sink {
             Sink::Langfuse(workers) => workers.export(span),
             Sink::Recording(recording) => recording.observation(span),
@@ -112,25 +129,38 @@ impl Ingestion {
 
     /// Queues `score`, a body the scores endpoint accepts, for the next batch.
     pub(crate) fn score(&self, score: Value) {
+        if self.is_stopped() {
+            return;
+        }
         match &self.sink {
             Sink::Langfuse(workers) => workers.score(score),
             Sink::Recording(recording) => recording.score(score),
         }
     }
 
-    /// Sends every queued observation and score, waiting for both to finish.
+    /// Sends every queued observation and score, waiting for both to finish, or, once it has
+    /// shut down, only reports what happened to them.
     pub(crate) fn flush(&self) -> FlushReport {
         match &self.sink {
+            Sink::Langfuse(workers) if self.is_stopped() => workers.report(),
             Sink::Langfuse(workers) => workers.flush(),
             Sink::Recording(_) => FlushReport::default(),
         }
     }
 
-    /// Sends every queued observation and score and stops sending. See [`Workers::shutdown`].
+    /// Sends every queued observation and score and stops sending or recording. Only the first
+    /// call does anything. See [`Workers::shutdown`].
     pub(crate) fn shutdown(&self) {
+        if self.stopped.swap(true, Ordering::Relaxed) {
+            return;
+        }
         if let Sink::Langfuse(workers) = &self.sink {
             workers.shutdown();
         }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
     }
 }
 
@@ -170,14 +200,10 @@ impl Workers {
             scores: Scores::new(config, queue_size, shutdown_deadline.clone()),
             shutdown_deadline,
             progress,
-            stopped: AtomicBool::new(false),
         }
     }
 
     fn export(&self, span: SpanData) {
-        if self.is_stopped() {
-            return;
-        }
         // The processor drops spans from a full queue without a word, so the backlog, which
         // counts at least as many as the queue holds, turns them away first.
         if self.backlog.admit() {
@@ -189,17 +215,11 @@ impl Workers {
     }
 
     fn score(&self, score: Value) {
-        if !self.is_stopped() {
-            self.scores.push(score);
-        }
+        self.scores.push(score);
     }
 
     /// Sends every queued observation and score, waiting for both to finish.
     fn flush(&self) -> FlushReport {
-        if self.is_stopped() {
-            return self.report();
-        }
-
         let queued = self.progress.queued();
         let scores_flushed = self.scores.flush();
 
@@ -220,16 +240,12 @@ impl Workers {
     }
 
     /// Sends every queued observation and score and stops both threads, waiting no longer than
-    /// `SHUTDOWN_TIMEOUT` for both together. Only the first call does anything.
+    /// `SHUTDOWN_TIMEOUT` for both together.
     ///
     /// It never needs an async runtime, so it also runs when a console command drops the
     /// application after its runtime has shut down. An export still waiting for Langfuse at the
     /// deadline is left to finish on its own thread, which ends with the process.
     fn shutdown(&self) {
-        if self.stopped.swap(true, Ordering::Relaxed) {
-            return;
-        }
-
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         let _ = self.shutdown_deadline.set(deadline);
         let scores_stopped = self.scores.shutdown();
@@ -242,10 +258,6 @@ impl Workers {
         if let Some(stopped) = scores_stopped {
             self.scores.join(stopped, deadline);
         }
-    }
-
-    fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Relaxed)
     }
 
     fn report(&self) -> FlushReport {
@@ -273,7 +285,7 @@ fn deployment(config: &LangfuseConfig) -> impl Iterator<Item = KeyValue> {
         .clone()
         .map(|release| KeyValue::new("langfuse.release", release));
 
-    [KeyValue::new("langfuse.environment", config.environment.clone())]
+    [KeyValue::new(ENVIRONMENT, config.environment.clone())]
         .into_iter()
         .chain(release)
 }

@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt::Display;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -9,8 +10,9 @@ use super::attributes::TraceAttributes;
 use super::handle::ObservationHandle;
 use super::kind::{Generation, Kind};
 use super::scope::{Scope, TraceCarrier};
-use super::state::{Details, Ending, Observation, payload};
+use super::state::{Details, Ending, Observation, model_parameters, payload};
 use crate::client::Langfuse;
+use crate::experiment::{ExperimentContext, ItemRecord};
 use crate::prompts::Prompt;
 
 /// An observation about to start, created with `langfuse.span(name)` or another observation type.
@@ -46,7 +48,9 @@ impl<'a, T> ObservationBuilder<'a, T> {
     /// and other values as JSON, such as `"pro"` as `pro` and `json!({"daily": 10})` as
     /// `{"daily":10}`.
     pub fn metadata(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
-        self.details.add_metadata(key.into(), value);
+        if let Some(value) = payload(value) {
+            self.details.metadata.insert(key.into(), value);
+        }
         self
     }
 
@@ -87,7 +91,7 @@ impl<'a, T> ObservationBuilder<'a, T> {
     /// unchanged; recording it never fails the work.
     pub async fn run<R, E: Display>(self, work: impl AsyncFnOnce(&Observation<T>) -> Result<R, E>) -> Result<R, E> {
         let observation = self.open("cancelled");
-        let result = observation.scope().enter(work(&observation)).await;
+        let result = observation.scope().enter(async { work(&observation).await }).await;
         observation.end(match &result {
             Ok(_) => Ending::Finished,
             Err(error) => Ending::Failed(error.to_string()),
@@ -114,6 +118,22 @@ impl<'a, T> ObservationBuilder<'a, T> {
         ObservationHandle::new(self.open("dropped without end"))
     }
 
+    /// This observation as the run observation of an experiment item: the top of a new trace,
+    /// whatever observation or host span the current task runs inside, always exported and part
+    /// of `experiment` with everything nested under it.
+    pub(crate) fn experiment_item_run(mut self, experiment: Arc<ExperimentContext>) -> Self {
+        self.details.detached = true;
+        self.details.sample_rate = 1.0;
+        self.details.experiment = Some(experiment);
+        self.under(Scope::default())
+    }
+
+    /// Records `item`, as an experiment item's run and task observations do.
+    pub(crate) fn experiment_item(mut self, item: Arc<ItemRecord>) -> Self {
+        self.details.item = Some(item);
+        self
+    }
+
     /// This observation, started in `parent`'s scope rather than the current task's.
     pub(super) fn under(mut self, parent: Scope) -> Self {
         self.parent = Some(parent);
@@ -137,12 +157,16 @@ impl ObservationBuilder<'_, Generation> {
     /// Records the parameters the model is called with, such as `json!({"temperature": 0.2})`.
     /// They must serialize to a JSON object.
     pub fn model_parameters(mut self, parameters: impl Serialize) -> Self {
-        self.details.model.set_parameters(parameters);
+        if let Some(parameters) = model_parameters(parameters) {
+            self.details.model.parameters = Some(parameters);
+        }
         self
     }
 
     /// Links the generation to the prompt version it uses, so Langfuse shows the generations of
-    /// each version. A [fallback](Prompt::is_fallback) isn't linked, as it has no version there.
+    /// each version. Langfuse keeps the link only for generations: an embedding sends it, but
+    /// Langfuse doesn't link it. A [fallback](Prompt::is_fallback) isn't linked, as it has no
+    /// version there.
     pub fn prompt(mut self, prompt: &Prompt) -> Self {
         self.details.model.link_prompt(prompt);
         self

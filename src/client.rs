@@ -5,8 +5,10 @@ use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
-use crate::api::{ApiClient, Prompts};
+use crate::api::{Api, ApiClient, Datasets, Project, Prompts};
 use crate::config::{LangfuseConfig, TraceLink};
+use crate::error::Error;
+use crate::experiment::ExperimentBuilder;
 use crate::ingestion::{FlushReport, Ingestion};
 use crate::mask::Mask;
 use crate::observation::{self, Details, Generation, Kind, ObservationBuilder, Scope, TraceAttributes, TraceCarrier};
@@ -23,6 +25,8 @@ pub struct Langfuse {
     api: Option<ApiClient>,
     /// Whether [`shutdown`](Self::shutdown) was called, after which nothing more is sent.
     shut_down: AtomicBool,
+    /// The id of the project the keys belong to, once Langfuse has told it.
+    project_id: OnceLock<String>,
     /// What [`Langfuse::fake`] records and the prompts it serves, instead of calling Langfuse.
     pub(crate) fake: Option<Fake>,
 }
@@ -36,6 +40,7 @@ impl Langfuse {
             mask,
             ingestion: OnceLock::new(),
             shut_down: AtomicBool::new(false),
+            project_id: OnceLock::new(),
             fake: None,
         }
     }
@@ -48,6 +53,7 @@ impl Langfuse {
             ingestion: OnceLock::from(Arc::new(Ingestion::recording(&config, fake.recording()))),
             api: None,
             shut_down: AtomicBool::new(false),
+            project_id: OnceLock::new(),
             config,
             service_name: String::new(),
             mask: Mask::default(),
@@ -123,6 +129,14 @@ impl Langfuse {
         ObservationBuilder::new(self, Kind::Evaluator, name.into())
     }
 
+    /// An experiment that runs a task on each of its items and records every run in Langfuse,
+    /// such as
+    /// `langfuse.experiment("capitals").on_items(items).task(answer).run().await?`. See
+    /// [`ExperimentBuilder::run`] for how the items are recorded.
+    pub fn experiment(&self, name: impl Into<String>) -> ExperimentBuilder<'_> {
+        ExperimentBuilder::new(self, name.into())
+    }
+
     /// Records that something happened at one instant, nested under the current observation.
     pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
         observation::event(
@@ -192,8 +206,10 @@ impl Langfuse {
     /// `langfuse.score(Score::boolean("thumbs up", true).trace(trace_id))`.
     ///
     /// Scores Langfuse wouldn't accept, such as one without a target, are dropped with an error
-    /// log. Scores of traces sampled out by `LANGFUSE_SAMPLE_RATE` are dropped too, decided from
-    /// the trace id as for the trace's observations; scores of sessions are always sent.
+    /// log. Scores of traces sampled out by `LANGFUSE_SAMPLE_RATE` are dropped too: inside an
+    /// observation of the trace, as that trace decided, such as in a job continuing it, and
+    /// otherwise from the trace id as for the trace's observations. Scores of sessions and dataset
+    /// runs are always sent.
     pub fn score(&self, score: Score) {
         let Some(score) = score.validated() else {
             return;
@@ -209,9 +225,60 @@ impl Langfuse {
 
     /// Langfuse's prompt management, such as
     /// `langfuse.prompts().get("support").label("staging").fetch().await?`. It works while
-    /// tracing is disabled, as long as both keys are set.
+    /// tracing is disabled, as long as both keys are set, in the application's context, such as a
+    /// request, command or job.
     pub fn prompts(&self) -> Prompts<'_> {
         Prompts::new(self.api.as_ref(), &self.config, self.fake.as_ref())
+    }
+
+    /// Langfuse's datasets, such as
+    /// `langfuse.datasets().create(NewDataset::new("support-qa")).await?`. Like
+    /// [`prompts`](Self::prompts), it needs both keys and the application's context, such as a
+    /// request, command or job.
+    pub fn datasets(&self) -> Datasets<'_> {
+        Datasets::new(self.api.as_ref(), self.fake.as_ref())
+    }
+
+    /// Reads from the Langfuse API, such as `langfuse.api().projects().get().await?`. Like
+    /// [`prompts`](Self::prompts), it needs both keys and the application's context, such as a
+    /// request, command or job.
+    pub fn api(&self) -> Api<'_> {
+        Api::new(self.api.as_ref())
+    }
+
+    /// Checks the keys with Langfuse and returns the project they belong to, asking Langfuse
+    /// each time it's called. Useful at startup or in a health check, as recording observations
+    /// and scores never reports rejected keys to the caller. Experiments link to their results in
+    /// the project it finds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoProject`] when the keys belong to no project, and otherwise as
+    /// [`Projects::get`](crate::Projects::get).
+    pub async fn auth_check(&self) -> Result<Project, Error> {
+        let project = self
+            .api()
+            .projects()
+            .get()
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(Error::NoProject)?;
+        let _ = self.project_id.set(project.id().to_owned());
+        Ok(project)
+    }
+
+    /// The id of the project the keys belong to, asking Langfuse only until it has answered once.
+    /// A fake never asks: it has the project stubbed with
+    /// [`with_project_id`](Self::with_project_id), or none.
+    pub(crate) async fn project_id(&self) -> Result<Option<String>, Error> {
+        if let Some(fake) = &self.fake {
+            return Ok(fake.project_id().map(str::to_owned));
+        }
+        match self.project_id.get() {
+            Some(id) => Ok(Some(id.clone())),
+            None => Ok(Some(self.auth_check().await?.id().to_owned())),
+        }
     }
 
     /// Sends every finished observation and queued score now and reports what happened to the
@@ -248,11 +315,18 @@ impl Langfuse {
         details
     }
 
-    /// Where finished observations go, started on first use, or `None` after shutting down or
-    /// when tracing is disabled in a service that isn't a fake.
-    pub(crate) fn ingestion(&self) -> Option<Arc<Ingestion>> {
+    /// Whether observations and scores recorded now would be sent, or kept by a fake: not after
+    /// shutting down, nor when tracing is disabled in a service that isn't a fake. Unlike
+    /// [`ingestion`](Self::ingestion), it never starts sending.
+    pub(crate) fn can_export(&self) -> bool {
         let shut_down = self.shut_down.load(Ordering::Relaxed);
-        (!shut_down && (self.fake.is_some() || self.is_tracing_enabled())).then(|| {
+        !shut_down && (self.fake.is_some() || self.is_tracing_enabled())
+    }
+
+    /// Where finished observations go, started on first use, or `None` when nothing
+    /// [can be exported](Self::can_export).
+    pub(crate) fn ingestion(&self) -> Option<Arc<Ingestion>> {
+        self.can_export().then(|| {
             self.ingestion
                 .get_or_init(|| Arc::new(Ingestion::start(&self.config, &self.service_name, self.mask.clone())))
                 .clone()

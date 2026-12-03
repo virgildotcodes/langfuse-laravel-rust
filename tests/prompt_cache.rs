@@ -2,11 +2,10 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use langfuse::{ChatEntry, ChatMessage, Langfuse, Prompt};
-use laravel::foundation::{Application, ApplicationBuilder};
+use langfuse::{ChatEntry, ChatMessage, Prompt};
 use laravel::http::client::{self, HttpFake};
 use serde_json::{Value, json};
-use support::with_keys;
+use support::{in_app, with_keys};
 
 const PROMPTS: &str = "https://cloud.langfuse.com/api/public/v2/prompts/*";
 
@@ -20,13 +19,6 @@ fn text_prompt(version: u32, template: &str) -> Value {
         "config": {},
         "prompt": template,
     })
-}
-
-/// Runs `test` in `builder`'s application, where HTTP fakes and the cache apply.
-async fn in_app(builder: ApplicationBuilder, test: impl AsyncFnOnce(&Application, &Langfuse)) {
-    let app = builder.create();
-    let langfuse = app.resolve::<Langfuse>().await;
-    app.scope(async || test(&app, &langfuse).await).await;
 }
 
 /// Waits up to 5 seconds for the fake to have recorded `count` requests.

@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use super::attributes::{TraceAttributes, metadata_attributes, request_wide};
 use super::kind::{Generation, Kind};
 use super::scope::{Parent, Scope, host_span};
+use crate::experiment::{ExperimentContext, ItemRecord};
 use crate::ingestion::Ingestion;
 use crate::mask::Mask;
 use crate::prompts::Prompt;
@@ -60,6 +61,10 @@ pub(crate) struct Details {
     /// The share of traces exported, which decides whether its trace is exported when it's
     /// top-level. Nested observations follow their trace's decision.
     pub(crate) sample_rate: f64,
+    /// The experiment item it belongs to, which it starts and passes on, or otherwise inherits.
+    pub(crate) experiment: Option<Arc<ExperimentContext>>,
+    /// What it records about its experiment item as the item's run or task observation.
+    pub(crate) item: Option<Arc<ItemRecord>>,
 }
 
 impl Details {
@@ -73,12 +78,8 @@ impl Details {
             trace: TraceAttributes::default(),
             detached: false,
             sample_rate: 1.0,
-        }
-    }
-
-    pub(crate) fn add_metadata(&mut self, key: String, value: impl Serialize) {
-        if let Some(value) = payload(value) {
-            self.metadata.insert(key, value);
+            experiment: None,
+            item: None,
         }
     }
 
@@ -120,7 +121,7 @@ impl Ending {
 #[derive(Debug, Default)]
 pub(crate) struct Model {
     pub(crate) name: Option<String>,
-    parameters: Option<Map<String, Value>>,
+    pub(crate) parameters: Option<Map<String, Value>>,
     usage: Option<BTreeMap<String, u64>>,
     cost: Option<BTreeMap<String, f64>>,
     completion_start_time: Option<SystemTime>,
@@ -161,14 +162,6 @@ impl Model {
         }
         self.prompt = Some((prompt.name().to_owned(), prompt.version()));
     }
-
-    pub(crate) fn set_parameters(&mut self, parameters: impl Serialize) {
-        match payload(parameters) {
-            Some(Value::Object(parameters)) => self.parameters = Some(parameters),
-            Some(_) => tracing::warn!(target: "langfuse", "model parameters must be a JSON object"),
-            None => {}
-        }
-    }
 }
 
 impl<T> Observation<T> {
@@ -204,14 +197,25 @@ impl<T> Observation<T> {
     /// Adds a metadata value, replacing any earlier one for `key`. Strings are sent as they are
     /// and other values as JSON.
     pub fn metadata(&self, key: impl Into<String>, value: impl Serialize) {
-        let key = key.into();
-        self.update(|state| state.details.add_metadata(key, value));
+        if let Some(value) = payload(value) {
+            let key = key.into();
+            self.update(|state| {
+                state.details.metadata.insert(key, value);
+            });
+        }
     }
 
     /// Sets trace attributes on this observation only, on top of the propagated ones and any set
     /// earlier. Unlike propagated values, they aren't limited to 200 characters.
     pub fn trace_attributes(&self, attributes: TraceAttributes) {
         self.update(|state| state.details.add_trace_attributes(attributes));
+    }
+
+    /// Records this observation as part of `experiment`, in place of the item it started in, such
+    /// as once the item's task observation is known. Observations already nested under it keep
+    /// the item they started in.
+    pub(crate) fn set_experiment(&self, experiment: Arc<ExperimentContext>) {
+        self.update(|state| state.details.experiment = Some(experiment));
     }
 
     /// The hex id of the trace this observation belongs to.
@@ -243,10 +247,12 @@ impl<T> Observation<T> {
     }
 
     /// Records that something happened, such as a cache miss, as a child of this observation.
+    /// Inside this observation's trace, it carries the trace attributes propagated where it's
+    /// recorded, too.
     pub fn event(&self, name: impl Into<Cow<'static, str>>, input: impl Serialize) {
         event(
             || self.ingestion.clone(),
-            self.scope(),
+            self.child_scope(),
             Details::new(Kind::Event, name.into()),
             input,
         );
@@ -255,6 +261,12 @@ impl<T> Observation<T> {
     /// The scope observations started inside this one nest under.
     pub(crate) fn scope(&self) -> Scope {
         self.scope.clone()
+    }
+
+    /// The scope an observation started now as this one's child nests in: this observation's,
+    /// with the attributes propagated where the current task runs in its trace.
+    pub(crate) fn child_scope(&self) -> Scope {
+        self.scope().with_current_propagation()
     }
 
     fn ids(&self) -> Parent {
@@ -298,7 +310,11 @@ impl State {
     /// span or when detached, starts a new trace. Either way it decides whether the trace is
     /// exported, whatever the host decided for its own spans. The observations nested under it
     /// inherit the trace name and host trace id it defaults to, below the propagated attributes.
+    ///
+    /// An observation in an experiment item doesn't carry the request-wide trace attributes, as
+    /// the item belongs to the experiment rather than the request that runs it.
     fn new(parent: Scope, mut details: Details) -> (Self, Scope) {
+        details.experiment = details.experiment.take().or(parent.experiment);
         let generator = RandomIdGenerator::default();
         let (trace_id, parent_span_id, defaults) = match parent.parent {
             Some(parent) => (parent.trace_id, Some(parent.span_id), TraceAttributes::new()),
@@ -324,9 +340,13 @@ impl State {
             span_id: generator.new_span_id(),
             sampled,
         };
+        let request_wide = match details.experiment {
+            Some(_) => TraceAttributes::new(),
+            None => request_wide(),
+        };
         let inherited = defaults
             .clone()
-            .merge(request_wide())
+            .merge(request_wide)
             .merge(TraceAttributes::clone(&parent.attributes));
         details.trace = inherited.merge(details.trace);
         let attributes = match parent.parent {
@@ -345,6 +365,7 @@ impl State {
         let scope = Scope {
             parent: Some(ids),
             attributes,
+            experiment: state.details.experiment.clone(),
         };
         (state, scope)
     }
@@ -373,6 +394,12 @@ impl State {
         let (ending, status) = ending.attributes_and_status();
         attributes.extend(ending);
         attributes.extend(details.trace.into_key_values(mask));
+        if let Some(experiment) = details.experiment {
+            attributes.extend(Arc::unwrap_or_clone(experiment).into_key_values(mask));
+        }
+        if let Some(item) = details.item {
+            attributes.extend(item.key_values(mask));
+        }
         attributes.extend(metadata_attributes(
             "langfuse.observation.metadata",
             details.metadata,
@@ -442,7 +469,9 @@ impl Observation<Generation> {
     /// Records the parameters the model was called with, such as `json!({"temperature": 0.2})`.
     /// They must serialize to a JSON object.
     pub fn model_parameters(&self, parameters: impl Serialize) {
-        self.update(|state| state.details.model.set_parameters(parameters));
+        if let Some(parameters) = model_parameters(parameters) {
+            self.update(|state| state.details.model.parameters = Some(parameters));
+        }
     }
 
     /// Records the units the call used under Langfuse's usage keys, such as
@@ -466,8 +495,9 @@ impl Observation<Generation> {
         self.update(|state| state.details.model.completion_start_time = Some(time));
     }
 
-    /// Links the generation to the prompt version it used, replacing any earlier link. A
-    /// [fallback](Prompt::is_fallback) isn't linked, as it has no version in Langfuse.
+    /// Links the generation to the prompt version it used, replacing any earlier link. Langfuse
+    /// keeps the link only for generations: an embedding sends it, but Langfuse doesn't link it.
+    /// A [fallback](Prompt::is_fallback) isn't linked, as it has no version in Langfuse.
     pub fn prompt(&self, prompt: &Prompt) {
         self.update(|state| state.details.model.link_prompt(prompt));
     }
@@ -484,6 +514,17 @@ fn iso_8601(time: SystemTime) -> Option<String> {
         .inspect_err(|error| tracing::warn!(target: "langfuse", "a completion start time is out of range: {error}"))
         .ok()
         .map(|time| format!("{time:.3}"))
+}
+
+/// `parameters` as the JSON object model parameters must be, or `None` with a warning.
+pub(crate) fn model_parameters(parameters: impl Serialize) -> Option<Map<String, Value>> {
+    match payload(parameters)? {
+        Value::Object(parameters) => Some(parameters),
+        _ => {
+            tracing::warn!(target: "langfuse", "model parameters must be a JSON object");
+            None
+        }
+    }
 }
 
 /// `value` as JSON, or `None` with a warning when it can't be represented as JSON.

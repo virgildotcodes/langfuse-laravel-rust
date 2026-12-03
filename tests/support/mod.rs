@@ -1,11 +1,15 @@
 // Each test binary uses a different part of the support code.
 #![allow(dead_code)]
 
+pub mod datasets;
 pub mod host;
+pub mod logs;
+pub mod openapi;
 pub mod stub;
 
-use langfuse::LangfuseServiceProvider;
+use langfuse::{Langfuse, LangfuseServiceProvider};
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::client::{self, HttpFake};
 use laravel::testing::prelude::*;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
@@ -55,6 +59,43 @@ pub fn with_keys() -> ApplicationBuilder {
     configure().with_envs(KEYS)
 }
 
+/// Runs `test` in `builder`'s application, where HTTP fakes and the cache apply.
+pub async fn in_app(builder: ApplicationBuilder, test: impl AsyncFnOnce(&Application, &Langfuse)) {
+    let app = builder.create();
+    let langfuse = app.resolve::<Langfuse>().await;
+    app.scope(async || test(&app, &langfuse).await).await;
+}
+
+/// The id of the project the test keys belong to, unless a test answers with another.
+pub const PROJECT_ID: &str = "cm1project";
+
+/// Answers every `GET /api/public/projects` in the current application scope with the project
+/// `project_id`, checked against the pinned spec, and turns away any other request through
+/// Laravel's HTTP client that isn't added to the fake, so experiments that look their project up
+/// never send the stub a REST request.
+pub fn answer_projects(project_id: &str) -> HttpFake {
+    let body = serde_json::json!({"data": [{
+        "id": project_id,
+        "name": "Support",
+        "organization": {"id": "cm1org", "name": "Acme"},
+        "metadata": {},
+    }]});
+    openapi::check_response("GET", "/api/public/projects", 200, &body).unwrap_or_else(|problem| panic!("{problem}"));
+    client::fake()
+        .with("*/api/public/projects", body)
+        .prevent_stray_requests()
+}
+
+/// Runs `test` in `builder`'s application, like [`in_app`], with the project lookups of
+/// experiments answered with [`PROJECT_ID`] by [`answer_projects`].
+pub async fn in_experiment_app(builder: ApplicationBuilder, test: impl AsyncFnOnce(&Application, &Langfuse)) {
+    in_app(builder, async |app, langfuse| {
+        let _projects = answer_projects(PROJECT_ID);
+        test(app, langfuse).await;
+    })
+    .await;
+}
+
 /// A test application that sends everything to `stub`.
 pub fn exporting_to(stub: &stub::Stub) -> ApplicationBuilder {
     exporting_with(stub, LangfuseServiceProvider::default())
@@ -89,14 +130,50 @@ pub fn bool_attribute(attributes: &[KeyValue], key: &str) -> Option<bool> {
         })
 }
 
-/// Every span the stub has received, after waiting for the first export.
+/// The path observations are exported to.
+pub const TRACES_PATH: &str = "/api/public/otel/v1/traces";
+
+/// Every span the stub has received, after waiting for the first export of observations. Other
+/// requests, such as scores, are left out.
 pub fn exported_spans(stub: &stub::Stub) -> Vec<Span> {
-    stub.wait_for(1);
+    stub.wait_for_path(TRACES_PATH, 1);
     stub.requests()
         .iter()
+        .filter(|request| request.path == TRACES_PATH)
         .flat_map(|request| request.export().resource_spans)
         .flat_map(|resource| resource.scope_spans)
         .flat_map(|scope| scope.spans)
+        .collect()
+}
+
+/// The path scores are sent to.
+pub const SCORES_PATH: &str = "/api/public/scores";
+
+/// Every request the stub has received with scores, without waiting.
+pub fn score_requests(stub: &stub::Stub) -> Vec<stub::Request> {
+    stub.requests()
+        .into_iter()
+        .filter(|request| request.path == SCORES_PATH)
+        .collect()
+}
+
+/// Every score the stub has received, in the order it received them, each request checked against
+/// the pinned OpenAPI spec.
+pub fn sent_scores(stub: &stub::Stub) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    score_requests(stub)
+        .iter()
+        .inspect(|request| {
+            openapi::check_request(&request.method, &request.path, &request.body)
+                .unwrap_or_else(|problem| panic!("{problem}"));
+        })
+        .flat_map(|request| match request.json() {
+            serde_json::Value::Array(scores) => scores,
+            body => panic!("expected an array of scores, got {body}"),
+        })
+        .map(|score| match score {
+            serde_json::Value::Object(score) => score,
+            score => panic!("expected a score object, got {score}"),
+        })
         .collect()
 }
 

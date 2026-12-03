@@ -21,8 +21,10 @@ impl LangfuseServiceProvider {
     /// personal data: `LangfuseServiceProvider::default().mask(|payload| redact(payload))`.
     ///
     /// Metadata reaches the mask as one object of all an observation's metadata, trace metadata
-    /// as another and a score's metadata as a third; score comments and values aren't masked. If the mask panics, the payload is exported as
-    /// `<fully masked due to failed mask function>` instead.
+    /// as another and a score's metadata as a third; score comments and values aren't masked. If
+    /// the mask panics, the payload is exported as `<fully masked due to failed mask function>`
+    /// instead. Metadata stays an object: a mask result that isn't one, such as that fallback, is
+    /// exported as the metadata key `masked`.
     pub fn mask(mut self, mask: impl Fn(Value) -> Value + Send + Sync + 'static) -> Self {
         self.mask = Mask::new(mask);
         self

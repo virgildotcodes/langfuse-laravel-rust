@@ -134,18 +134,30 @@ impl Stub {
 
     /// The first `count` requests, waiting for them to arrive.
     pub fn wait_for(&self, count: usize) -> Vec<Request> {
+        self.wait_for_matching(count, |_| true)
+    }
+
+    /// The first `count` requests to `path`, waiting for them to arrive.
+    pub fn wait_for_path(&self, path: &str, count: usize) -> Vec<Request> {
+        self.wait_for_matching(count, |request| request.path == path)
+    }
+
+    fn wait_for_matching(&self, count: usize, matches: impl Fn(&Request) -> bool) -> Vec<Request> {
         let deadline = Instant::now() + PATIENCE;
         let mut requests = self.state.requests.lock().unwrap();
-        while requests.len() < count {
+        loop {
+            let matching: Vec<Request> = requests.iter().filter(|request| matches(request)).cloned().collect();
+            if matching.len() >= count {
+                return matching[..count].to_vec();
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "expected {count} requests, but the stub received {}",
-                requests.len()
+                "expected {count} matching requests, but the stub received {}: {requests:?}",
+                matching.len()
             );
             requests = self.state.arrived.wait_timeout(requests, remaining).unwrap().0;
         }
-        requests[..count].to_vec()
     }
 }
 

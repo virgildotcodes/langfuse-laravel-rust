@@ -189,7 +189,7 @@ fn add_tags(tags: &mut Vec<String>, new: impl IntoIterator<Item = String>) {
 }
 
 /// `metadata`, rewritten by `mask`, as the attributes Langfuse reads it from: one per key under
-/// `prefix`, or one at `prefix` when the mask replaces the whole object, such as when it fails.
+/// `prefix`, with `{prefix}.masked` when the mask replaces the whole object, such as when it fails.
 pub(crate) fn metadata_attributes(
     prefix: &'static str,
     metadata: BTreeMap<String, Value>,
@@ -199,13 +199,10 @@ pub(crate) fn metadata_attributes(
         return Vec::new();
     }
 
-    match mask.apply(Value::Object(metadata.into_iter().collect())) {
-        Value::Object(metadata) => metadata
-            .iter()
-            .map(|(key, value)| KeyValue::new(format!("{prefix}.{key}"), metadata_text(value)))
-            .collect(),
-        masked => vec![KeyValue::new(prefix, metadata_text(&masked))],
-    }
+    mask.apply_to_metadata(metadata.into_iter().collect())
+        .iter()
+        .map(|(key, value)| KeyValue::new(format!("{prefix}.{key}"), metadata_text(value)))
+        .collect()
 }
 
 /// `value` as Langfuse stores metadata from this SDK: strings unquoted, anything else as JSON.

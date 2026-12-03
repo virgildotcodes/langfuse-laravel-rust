@@ -11,7 +11,7 @@ use prost::Message;
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
-use serde::Deserialize;
+use serde_json::Value;
 
 use crate::config::{Compression, LangfuseConfig};
 
@@ -53,6 +53,10 @@ pub(crate) enum TransportError {
     Request(#[from] reqwest::Error),
     #[error("the export couldn't be compressed: {0}")]
     Compression(#[from] std::io::Error),
+    /// Langfuse answered with success but its answer couldn't be read, so what it accepted is
+    /// unknown. Sending again could duplicate what it did accept.
+    #[error("Langfuse answered with success, but its answer couldn't be read: {0}")]
+    Unacknowledged(String),
     #[error("the request ran out of time")]
     OutOfTime,
 }
@@ -102,18 +106,18 @@ impl Transport {
             if self.compression == Compression::Gzip {
                 request = request.header(CONTENT_ENCODING, "gzip");
             }
-            Ok(accepted_export(successful(request.body(body.clone()).send()?)?))
+            accepted_export(successful(request.body(body.clone()).send()?)?)
         })
     }
 
     /// Posts a JSON array of `scores`, retrying like [`send_traces`](Self::send_traces).
-    pub(crate) fn send_scores(&self, json: Vec<u8>, scores: usize) -> Result<Accepted, TransportError> {
+    pub(crate) fn send_scores(&self, json: Vec<u8>) -> Result<Accepted, TransportError> {
         let deadline = Instant::now() + self.timeout;
         self.retrying(deadline, is_temporary, || {
             let request = self
                 .post("/api/public/scores", deadline)?
                 .header(CONTENT_TYPE, "application/json");
-            Ok(accepted_scores(successful(request.body(json.clone()).send()?)?, scores))
+            accepted_scores(successful(request.body(json.clone()).send()?)?)
         })
     }
 
@@ -172,7 +176,11 @@ impl Transport {
             return Ok(client);
         }
 
-        let client = Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        // Only `retrying` resends a request, so none starts after shutting down gives up.
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
         Ok(self.client.get_or_init(|| client))
     }
 }
@@ -208,65 +216,59 @@ fn successful(response: Response) -> Result<Response, TransportError> {
 }
 
 /// What Langfuse reports about an accepted export: an OTLP protobuf response may describe a
-/// partial success, while a JSON or empty body accepts everything.
-fn accepted_export(response: Response) -> Accepted {
-    let is_protobuf = response
+/// partial success, while a JSON or empty body accepts everything. A protobuf response that can't
+/// be read or decoded acknowledges nothing.
+fn accepted_export(response: Response) -> Result<Accepted, TransportError> {
+    if !is_protobuf(&response) {
+        return Ok(Accepted::default());
+    }
+
+    let body = response.bytes().map_err(unacknowledged)?;
+    let answer = ExportTraceServiceResponse::decode(body).map_err(unacknowledged)?;
+    let partial_success = answer.partial_success.unwrap_or_default();
+    Ok(Accepted {
+        rejected: usize::try_from(partial_success.rejected_spans).unwrap_or(0),
+        reason: partial_success.error_message,
+    })
+}
+
+/// Whether `response`'s media type is OTLP protobuf, compared without case or parameters.
+fn is_protobuf(response: &Response) -> bool {
+    response
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/x-protobuf"));
-    if !is_protobuf {
-        return Accepted::default();
-    }
-
-    let partial_success = response
-        .bytes()
-        .ok()
-        .and_then(|body| ExportTraceServiceResponse::decode(body).ok())
-        .and_then(|answer| answer.partial_success)
-        .unwrap_or_default();
-    Accepted {
-        rejected: usize::try_from(partial_success.rejected_spans).unwrap_or(0),
-        reason: partial_success.error_message,
-    }
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/x-protobuf"))
 }
 
-/// Langfuse's `207 Multi-Status` answer to a batch of scores it only partly accepted.
-#[derive(Deserialize)]
-struct PartlyAccepted {
-    rejected: usize,
-    errors: Vec<ScoreError>,
+/// What Langfuse reports about the scores it accepted, judged by the body whatever the success
+/// status, as the official SDKs do. A partial success (`207 Multi-Status`) lists how many it
+/// rejected and why, read leniently, while any other JSON accepts everything. A body that isn't
+/// JSON, such as a proxy's HTML page, acknowledges nothing.
+fn accepted_scores(response: Response) -> Result<Accepted, TransportError> {
+    let body = response.text().map_err(unacknowledged)?;
+    let answer: Value = serde_json::from_str(&body).map_err(|_| TransportError::Unacknowledged(body))?;
+    let rejected = answer
+        .get("rejected")
+        .and_then(Value::as_u64)
+        .and_then(|rejected| usize::try_from(rejected).ok())
+        .unwrap_or(0);
+    let reasons: Vec<&str> = answer
+        .get("errors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|error| error.get("message")?.as_str())
+        .collect();
+    Ok(Accepted {
+        rejected,
+        reason: reasons.join("; "),
+    })
 }
 
-#[derive(Deserialize)]
-struct ScoreError {
-    message: String,
-}
-
-/// What Langfuse reports about `scores` it accepted: a `207` lists how many it rejected and why,
-/// while other successes accept everything. A `207` that can't be read counts every score as
-/// rejected.
-fn accepted_scores(response: Response, scores: usize) -> Accepted {
-    if response.status() != StatusCode::MULTI_STATUS {
-        return Accepted::default();
-    }
-
-    let body = response.text().unwrap_or_default();
-    match serde_json::from_str::<PartlyAccepted>(&body) {
-        Ok(answer) => Accepted {
-            rejected: answer.rejected,
-            reason: answer
-                .errors
-                .into_iter()
-                .map(|error| error.message)
-                .collect::<Vec<_>>()
-                .join("; "),
-        },
-        Err(_) => Accepted {
-            rejected: scores,
-            reason: body,
-        },
-    }
+fn unacknowledged(error: impl fmt::Display) -> TransportError {
+    TransportError::Unacknowledged(error.to_string())
 }
 
 /// The wait Langfuse asks for in seconds; the HTTP-date form isn't supported and falls back to

@@ -2,10 +2,10 @@ mod support;
 
 use std::time::{Duration, SystemTime};
 
-use langfuse::{Delivery, Error, FlushReport, Langfuse};
+use langfuse::{Delivery, Error, FlushReport, Langfuse, Score};
 use serde_json::json;
 use support::stub::{Response, Stub};
-use support::{configure, exporting_to, string_attribute};
+use support::{configure, exporting_to, string_attribute, with_keys};
 
 #[laravel::test]
 async fn a_finished_span_is_exported_with_its_input_and_output() {
@@ -240,4 +240,29 @@ async fn exports_do_not_follow_redirects() {
     );
     assert_eq!(stub.requests().len(), 1);
     assert!(elsewhere.requests().is_empty());
+}
+
+#[laravel::test]
+async fn exports_and_scores_keep_the_base_url_prefix() {
+    let stub = Stub::start();
+    let app = with_keys()
+        .with_env("LANGFUSE_BASE_URL", format!("{}/langfuse/", stub.url()))
+        .create();
+    let langfuse = app.resolve::<Langfuse>().await;
+
+    let _ = langfuse
+        .span("lookup")
+        .run(async |observation| {
+            observation.score(Score::numeric("quality", 1.0));
+            Ok::<_, Error>(())
+        })
+        .await;
+    langfuse.flush().await;
+
+    let mut paths: Vec<String> = stub.wait_for(2).into_iter().map(|request| request.path).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        ["/langfuse/api/public/otel/v1/traces", "/langfuse/api/public/scores"]
+    );
 }
