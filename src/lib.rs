@@ -13,10 +13,13 @@ mod provider;
 mod score;
 mod testing;
 
-pub use api::{Api, DatasetPageRequest, Datasets, Page, Project, Projects, PromptRequest, PromptSelection, Prompts};
+pub use api::{
+    Api, DatasetItemsRequest, DatasetPageRequest, DatasetRequest, Datasets, Page, Project, Projects, PromptRequest,
+    PromptSelection, Prompts,
+};
 pub use client::Langfuse;
 pub use config::{Compression, LangfuseConfig, TraceLink};
-pub use datasets::{Dataset, NewDataset};
+pub use datasets::{Dataset, DatasetItem, DatasetItemStatus, DatasetSnapshot, NewDataset, NewDatasetItem};
 pub use error::Error;
 pub use ingestion::{Delivery, FlushReport};
 pub use observation::{

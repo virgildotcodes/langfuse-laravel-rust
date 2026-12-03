@@ -32,6 +32,16 @@ pub enum Error {
         selection: PromptSelection,
     },
 
+    /// Langfuse has no `resource`, such as a `dataset` or `dataset item`, named or identified by
+    /// `name`.
+    #[error("Langfuse has no {resource} `{name}`")]
+    NotFound {
+        /// What was asked for, such as `dataset` or `dataset item`.
+        resource: &'static str,
+        /// The name or id it was asked for by.
+        name: String,
+    },
+
     /// A request to the Langfuse API failed, such as when Langfuse couldn't be reached, rejected
     /// the keys or sent a response that isn't understood.
     #[error("the request to the Langfuse API failed: {0}")]
@@ -40,4 +50,9 @@ pub enum Error {
     /// The prompt cache store couldn't be read or written.
     #[error("the Langfuse prompt cache failed: {0}")]
     Cache(laravel::Error),
+
+    /// A payload given to a write, such as a dataset item's input, can't be represented as JSON,
+    /// so nothing was sent.
+    #[error("the payload can't be sent to Langfuse: {0}")]
+    InvalidPayload(String),
 }

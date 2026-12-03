@@ -23,6 +23,11 @@ impl<T> Page<T> {
         &self.data
     }
 
+    /// The page's entries, taken from the page.
+    pub fn into_data(self) -> Vec<T> {
+        self.data
+    }
+
     /// The page's number, starting at 1.
     pub fn page(&self) -> u32 {
         self.meta.page

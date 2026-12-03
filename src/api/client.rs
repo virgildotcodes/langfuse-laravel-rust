@@ -75,6 +75,12 @@ impl ApiClient {
         self.request(Method::PATCH, path)
     }
 
+    /// A `DELETE` request to `path` under the base URL, sent once within `LANGFUSE_TIMEOUT`, that
+    /// fails for a response outside `2xx`.
+    pub(crate) fn delete(&self, path: &str) -> PendingRequest {
+        self.request(Method::DELETE, path)
+    }
+
     // Only reads are retried: a write that reached Langfuse before failing would be made twice.
     fn request(&self, method: Method, path: &str) -> PendingRequest {
         self.http

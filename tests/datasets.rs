@@ -1,5 +1,7 @@
 mod support;
 
+use std::collections::BTreeMap;
+
 use langfuse::{Error, NewDataset};
 use laravel::http::client::{self, HttpFake, Request};
 use laravel::time::Timestamp;
@@ -167,6 +169,25 @@ async fn dataset_lists_are_retried_when_unavailable() {
         let sent = checked_requests(&http);
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(sent.iter().all(|request| request.url() == DATASETS), "{sent:?}");
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_unserializable_payload_fails_the_create_before_sending() {
+    in_app(with_keys(), async |_app, langfuse| {
+        let http = client::fake().prevent_stray_requests();
+        let new_dataset = NewDataset::new("support-qa")
+            .metadata(BTreeMap::from([((1, 2), 3)]))
+            .input_schema(json!({"type": "object"}));
+
+        let error = langfuse.datasets().create(new_dataset).await.unwrap_err();
+
+        assert!(
+            matches!(&error, Error::InvalidPayload(problem) if problem.contains("metadata")),
+            "{error:?}"
+        );
+        assert!(http.sent().is_empty(), "nothing is sent");
     })
     .await;
 }
