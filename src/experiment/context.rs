@@ -1,3 +1,4 @@
+use laravel::time::Timestamp;
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -15,6 +16,9 @@ pub(crate) struct ExperimentContext {
     run_name: String,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     metadata: Map<String, Value>,
+    /// The dataset the item belongs to, for a dataset's item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dataset_id: Option<String>,
     item_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     item_metadata: Option<Map<String, Value>>,
@@ -28,6 +32,7 @@ impl ExperimentContext {
         id: String,
         run_name: String,
         metadata: Map<String, Value>,
+        dataset_id: Option<String>,
         item_id: String,
         item_metadata: Option<Map<String, Value>>,
     ) -> Self {
@@ -35,6 +40,7 @@ impl ExperimentContext {
             id,
             run_name,
             metadata,
+            dataset_id,
             item_id,
             item_metadata,
             root_observation_id: None,
@@ -61,6 +67,8 @@ impl ExperimentContext {
             Some(KeyValue::new("langfuse.experiment.id", self.id)),
             Some(KeyValue::new("langfuse.experiment.name", self.run_name)),
             (!self.metadata.is_empty()).then(|| metadata("langfuse.experiment.metadata", self.metadata)),
+            self.dataset_id
+                .map(|dataset_id| KeyValue::new("langfuse.experiment.dataset.id", dataset_id)),
             Some(KeyValue::new("langfuse.experiment.item.id", self.item_id)),
             self.item_metadata
                 .map(|item_metadata| metadata("langfuse.experiment.item.metadata", item_metadata)),
@@ -73,11 +81,13 @@ impl ExperimentContext {
 }
 
 /// What an experiment item's run and task observations record beyond its [`ExperimentContext`]:
-/// the experiment's description and the output the item expects.
+/// the experiment's description, the output the item expects and, for an item of a dataset
+/// snapshot fetched at a version, that version.
 #[derive(Debug, Clone)]
 pub(crate) struct ItemRecord {
     pub(crate) description: Option<String>,
     pub(crate) expected_output: Option<Value>,
+    pub(crate) version: Option<Timestamp>,
 }
 
 impl ItemRecord {
@@ -96,6 +106,8 @@ impl ItemRecord {
                 .clone()
                 .map(|description| KeyValue::new("langfuse.experiment.description", description)),
             expected_output,
+            self.version
+                .map(|version| KeyValue::new("langfuse.experiment.item.version", version.to_string())),
         ]
         .into_iter()
         .flatten()

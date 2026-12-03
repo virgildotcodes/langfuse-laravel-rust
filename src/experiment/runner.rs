@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use super::builder::ExperimentTask;
 use super::result::{ExperimentResult, ItemFailure, ItemResult};
-use super::{ExperimentContext, ExperimentItem, ItemRecord};
+use super::{ExperimentContext, ExperimentItem, ItemRecord, short_hash};
 use crate::client::Langfuse;
 use crate::error::Error;
 use crate::observation::ObservationBuilder;
@@ -38,9 +38,17 @@ pub(super) fn explicit_id(explicit: Option<String>) -> Result<Option<String>, Er
     }
 }
 
-/// An experiment id for a run without one.
-pub(super) fn random_id() -> String {
-    format!("{:016x}", rand::random::<u64>())
+/// The experiment id of a run without one: for a dataset's items in a known project, the
+/// stable id Langfuse and the official SDKs derive from the project, the dataset and the run
+/// name, and otherwise a random one.
+pub(super) fn generated_id(project_id: Option<&str>, dataset_id: Option<&str>, run_name: &str) -> String {
+    match (project_id, dataset_id) {
+        (Some(project_id), Some(dataset_id)) => {
+            let identity = ["langfuse-experiment-v1", project_id, dataset_id, run_name];
+            short_hash(serde_json::to_string(&identity).expect("strings always encode as JSON"))
+        }
+        _ => format!("{:016x}", rand::random::<u64>()),
+    }
 }
 
 /// The id of the project the run's items go to, or `None` when they can't be sent or, with a
@@ -121,12 +129,14 @@ impl Experiment<'_> {
             self.id.clone(),
             self.run_name.clone(),
             self.metadata.clone(),
+            item.dataset.as_ref().map(|dataset| dataset.id.clone()),
             item_id.clone(),
             item.metadata.as_ref().and_then(Value::as_object).cloned(),
         );
         let record = Arc::new(ItemRecord {
             description: self.description.clone(),
             expected_output: item.expected_output.clone(),
+            version: item.dataset.as_ref().and_then(|dataset| dataset.version),
         });
 
         let mut trace_id = String::new();
@@ -178,7 +188,8 @@ impl Experiment<'_> {
     }
 
     /// `observation` as an item's run or task observation: with the item's input, its record and
-    /// the item's metadata, then the experiment's, then the experiment and run names, which win.
+    /// the item's metadata, then the experiment's, then the experiment and run names and, for a
+    /// dataset's item, the dataset and item ids, which win.
     fn observed<'b>(
         &self,
         observation: ObservationBuilder<'b>,
@@ -186,7 +197,7 @@ impl Experiment<'_> {
         record: &Arc<ItemRecord>,
     ) -> ObservationBuilder<'b> {
         let item_metadata = item.metadata.as_ref().and_then(Value::as_object).into_iter().flatten();
-        item_metadata
+        let observation = item_metadata
             .chain(&self.metadata)
             .fold(observation, |observation, (key, value)| {
                 observation.metadata(key.clone(), value)
@@ -194,6 +205,12 @@ impl Experiment<'_> {
             .metadata("experiment_name", &self.name)
             .metadata("experiment_run_name", &self.run_name)
             .input(&item.input)
-            .experiment_item(record.clone())
+            .experiment_item(record.clone());
+        match &item.dataset {
+            Some(dataset) => observation
+                .metadata("dataset_id", &dataset.id)
+                .metadata("dataset_item_id", item.resolved_id()),
+            None => observation,
+        }
     }
 }

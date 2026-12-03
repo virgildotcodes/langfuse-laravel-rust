@@ -3,6 +3,9 @@ mod context;
 mod result;
 mod runner;
 
+use std::sync::Arc;
+
+use laravel::time::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -11,6 +14,7 @@ pub use builder::{ExperimentBuilder, ExperimentTask};
 pub(crate) use context::{ExperimentContext, ItemRecord};
 pub use result::{ExperimentResult, ItemFailure, ItemResult};
 
+use crate::datasets::DatasetItem;
 use crate::observation::payload;
 
 /// An item an experiment runs its task on: an input, the output expected for it and its metadata,
@@ -28,6 +32,15 @@ pub struct ExperimentItem {
     /// only passed to the task.
     pub metadata: Option<Value>,
     id: Option<String>,
+    /// The dataset it's an item of, for an item of a dataset snapshot.
+    dataset: Option<Arc<DatasetSource>>,
+}
+
+/// The Langfuse dataset an experiment's items come from, as of the version they were fetched at.
+#[derive(Debug, PartialEq)]
+pub(crate) struct DatasetSource {
+    pub(crate) id: String,
+    pub(crate) version: Option<Timestamp>,
 }
 
 impl ExperimentItem {
@@ -38,6 +51,18 @@ impl ExperimentItem {
             expected_output: None,
             metadata: None,
             id: None,
+            dataset: None,
+        }
+    }
+
+    /// The experiment item for `item` of the dataset `dataset`, identified by the item's id.
+    fn from_dataset(item: &DatasetItem, dataset: &Arc<DatasetSource>) -> Self {
+        Self {
+            input: item.input().cloned().unwrap_or_default(),
+            expected_output: item.expected_output().cloned(),
+            metadata: item.metadata().cloned(),
+            id: Some(item.id().to_owned()),
+            dataset: Some(dataset.clone()),
         }
     }
 
@@ -69,10 +94,17 @@ impl ExperimentItem {
             return id.clone();
         }
 
-        let hashed = match &self.input {
-            Value::String(text) => Sha256::digest(text),
-            input => Sha256::digest(input.to_string()),
-        };
-        hashed[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+        match &self.input {
+            Value::String(text) => short_hash(text),
+            input => short_hash(input.to_string()),
+        }
     }
+}
+
+/// The first 16 lowercase hex digits of the SHA-256 of `bytes`.
+fn short_hash(bytes: impl AsRef<[u8]>) -> String {
+    Sha256::digest(bytes)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

@@ -65,16 +65,16 @@ pub async fn in_app(builder: ApplicationBuilder, test: impl AsyncFnOnce(&Applica
     app.scope(async || test(&app, &langfuse).await).await;
 }
 
-/// The id of the project the test keys belong to, as [`answer_projects`] answers.
+/// The id of the project the test keys belong to, unless a test answers with another.
 pub const PROJECT_ID: &str = "cm1project";
 
-/// Answers every `GET /api/public/projects` in the current application scope with the test
-/// keys' project, checked against the pinned spec, and turns away any other request through
-/// Laravel's HTTP client, so experiments that look their project up never send the stub a REST
-/// request.
-pub fn answer_projects() -> HttpFake {
+/// Answers every `GET /api/public/projects` in the current application scope with the project
+/// `project_id`, checked against the pinned spec, and turns away any other request through
+/// Laravel's HTTP client that isn't added to the fake, so experiments that look their project up
+/// never send the stub a REST request.
+pub fn answer_projects(project_id: &str) -> HttpFake {
     let body = serde_json::json!({"data": [{
-        "id": PROJECT_ID,
+        "id": project_id,
         "name": "Support",
         "organization": {"id": "cm1org", "name": "Acme"},
         "metadata": {},
@@ -86,10 +86,10 @@ pub fn answer_projects() -> HttpFake {
 }
 
 /// Runs `test` in `builder`'s application, like [`in_app`], with the project lookups of
-/// experiments answered by [`answer_projects`].
+/// experiments answered with [`PROJECT_ID`] by [`answer_projects`].
 pub async fn in_experiment_app(builder: ApplicationBuilder, test: impl AsyncFnOnce(&Application, &Langfuse)) {
     in_app(builder, async |app, langfuse| {
-        let _projects = answer_projects();
+        let _projects = answer_projects(PROJECT_ID);
         test(app, langfuse).await;
     })
     .await;

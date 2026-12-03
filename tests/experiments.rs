@@ -2,7 +2,9 @@ mod support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use langfuse::{Error, ExperimentItem, ExperimentResult, Langfuse, LangfuseServiceProvider, TraceCarrier};
+use langfuse::{
+    DatasetSnapshot, Error, ExperimentItem, ExperimentResult, Langfuse, LangfuseServiceProvider, TraceCarrier,
+};
 use laravel::container::Inject;
 use laravel::http::client::{self, HttpFake};
 use laravel::queue::{Queueable, job};
@@ -83,6 +85,79 @@ fn project_lookups(http: &HttpFake) -> usize {
     sent.iter()
         .filter(|request| request.url().ends_with("/api/public/projects"))
         .count()
+}
+
+/// The project and dataset of the cross-SDK golden vectors for stable experiment ids.
+const GOLDEN_PROJECT_ID: &str = "7a88fb47-b4e2-43b8-a06c-a5ce950dc53a";
+const DATASET_ID: &str = "cm9x1dataset0000000000001";
+
+/// A dataset item of the `capitals` dataset, as Langfuse sends it.
+fn dataset_item(id: &str, input: Value, expected_output: Value, metadata: Value) -> Value {
+    json!({
+        "id": id,
+        "status": "ACTIVE",
+        "input": input,
+        "expectedOutput": expected_output,
+        "metadata": metadata,
+        "sourceTraceId": null,
+        "sourceObservationId": null,
+        "datasetId": DATASET_ID,
+        "datasetName": "capitals",
+        "createdAt": "2026-01-02T03:04:05.000Z",
+        "updatedAt": "2026-01-03T03:04:05.000Z",
+        "version": "2026-01-03T03:04:05.000Z",
+        "mediaReferences": null,
+    })
+}
+
+/// Answers the project lookup with `project_id` and the `capitals` dataset with `items` in the
+/// current application scope, every answer checked against the pinned spec, for as long as the
+/// returned fake is kept.
+fn answer_dataset(project_id: &str, items: Value) -> HttpFake {
+    let dataset = json!({
+        "id": DATASET_ID,
+        "name": "capitals",
+        "description": null,
+        "metadata": null,
+        "inputSchema": null,
+        "expectedOutputSchema": null,
+        "projectId": project_id,
+        "createdAt": "2026-01-02T03:04:05.000Z",
+        "updatedAt": "2026-01-03T03:04:05.000Z",
+    });
+    let page = json!({
+        "data": items,
+        "meta": {"page": 1, "limit": 50, "totalItems": items.as_array().unwrap().len(), "totalPages": 1},
+    });
+    for (path, body) in [
+        ("/api/public/v2/datasets/{datasetName}", &dataset),
+        ("/api/public/dataset-items", &page),
+    ] {
+        openapi::check_response("GET", path, 200, body).unwrap_or_else(|problem| panic!("{problem}"));
+    }
+
+    answer_projects(project_id)
+        .with("*/api/public/v2/datasets/capitals", dataset)
+        .with("*/api/public/dataset-items*", page)
+}
+
+/// The `capitals` dataset at `version`, or its latest items.
+async fn snapshot(langfuse: &Langfuse, version: Option<Timestamp>) -> DatasetSnapshot {
+    let request = langfuse.datasets().get("capitals");
+    let request = match version {
+        Some(version) => request.version(version),
+        None => request,
+    };
+    request.fetch().await.unwrap()
+}
+
+/// The capital of the country an item's input names, as JSON.
+async fn capital_of(item: ExperimentItem) -> Result<&'static str, String> {
+    match item.input["country"].as_str() {
+        Some("France") => Ok("Paris"),
+        Some("Japan") => Ok("Tokyo"),
+        _ => Err(format!("no capital is known for {}", item.input)),
+    }
 }
 
 /// Starts its observation as a child of the observation `carrier` was captured in.
@@ -174,7 +249,7 @@ async fn experiment_attributes_reach_every_observation_in_an_item() {
 
     let result = app
         .scope(async || {
-            let _projects = answer_projects();
+            let _projects = answer_projects(PROJECT_ID);
             langfuse
                 .experiment("capitals")
                 .run_name("capitals run 1")
@@ -814,7 +889,7 @@ async fn experiment_urls_use_the_project() {
     let stub = Stub::start();
 
     in_app(exporting_to(&stub), async |_, langfuse| {
-        let http = answer_projects();
+        let http = answer_projects(PROJECT_ID);
         let result = langfuse
             .experiment("capitals")
             .experiment_id("capitals/2026 run")
@@ -840,7 +915,7 @@ async fn the_project_is_looked_up_once_per_service() {
     let stub = Stub::start();
 
     in_app(exporting_to(&stub), async |_, langfuse| {
-        let http = answer_projects();
+        let http = answer_projects(PROJECT_ID);
         for _ in 0..2 {
             let result = langfuse
                 .experiment("capitals")
@@ -919,7 +994,7 @@ async fn the_project_is_not_looked_up_when_nothing_can_be_exported() {
     in_app(
         with_keys().with_env("LANGFUSE_TRACING_ENABLED", "false"),
         async |_, langfuse| {
-            let http = answer_projects();
+            let http = answer_projects(PROJECT_ID);
             let result = langfuse
                 .experiment("capitals")
                 .on_items([ExperimentItem::new("France")])
@@ -934,4 +1009,212 @@ async fn the_project_is_not_looked_up_when_nothing_can_be_exported() {
         },
     )
     .await;
+}
+
+#[laravel::test]
+async fn dataset_experiments_have_a_stable_id_per_project_dataset_and_run() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let items = json!([dataset_item(
+            "item-1",
+            json!({"country": "France"}),
+            json!("Paris"),
+            json!(null)
+        )]);
+        let _langfuse_api = answer_dataset(GOLDEN_PROJECT_ID, items);
+        let capitals = snapshot(langfuse, None).await;
+
+        let mut ids = Vec::new();
+        for run_name in ["my-run", "Läufe \"v2\" 🚀 – 2026-10-06T12:00:00.000Z"] {
+            let result = langfuse
+                .experiment("capitals")
+                .run_name(run_name)
+                .on(&capitals)
+                .task(capital_of)
+                .run()
+                .await
+                .unwrap();
+            ids.push(result.experiment_id().to_owned());
+        }
+
+        assert_eq!(ids, ["a1164c0f238e4173", "dce21641128b88a8"]);
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn dataset_items_are_identified_by_their_ids() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let items = json!([
+            dataset_item("item-1", json!({"country": "France"}), json!("Paris"), json!(null)),
+            dataset_item("item-2", json!({"country": "Japan"}), json!("Tokyo"), json!(null)),
+        ]);
+        let _langfuse_api = answer_dataset(PROJECT_ID, items);
+        let capitals = snapshot(langfuse, None).await;
+        let result = langfuse
+            .experiment("capitals")
+            .on(&capitals)
+            .task(|item| async move {
+                langfuse.generation("answer").run_infallible(async |_| ()).await;
+                capital_of(item).await
+            })
+            .run()
+            .await
+            .unwrap();
+
+        let spans = exported_spans(&stub);
+        assert_eq!(spans.len(), 6);
+        let ids: Vec<&str> = result.items().iter().map(|item| item.item_id()).collect();
+        assert_eq!(ids, ["item-1", "item-2"]);
+        assert_eq!(result.items()[1].output(), &json!("Tokyo"));
+        for item in result.items() {
+            for name in [RUN, TASK, "answer"] {
+                let span = span_in(&spans, item.trace_id(), name);
+                assert_eq!(
+                    attribute(span, "langfuse.experiment.item.id"),
+                    Some(item.item_id()),
+                    "{name}"
+                );
+                assert_eq!(
+                    attribute(span, "langfuse.experiment.dataset.id"),
+                    Some(DATASET_ID),
+                    "{name}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn items_of_a_versioned_snapshot_record_the_version() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let items = json!([dataset_item(
+            "item-1",
+            json!({"country": "France"}),
+            json!("Paris"),
+            json!(null)
+        )]);
+        let version: Timestamp = "2026-01-21T14:35:42.125Z".parse().unwrap();
+        let _langfuse_api = answer_dataset(PROJECT_ID, items);
+        let versioned = snapshot(langfuse, Some(version)).await;
+        let latest = snapshot(langfuse, None).await;
+        let mut traces = Vec::new();
+        for capitals in [&versioned, &latest] {
+            let result = langfuse
+                .experiment("capitals")
+                .on(capitals)
+                .task(|item| async move {
+                    langfuse.generation("answer").run_infallible(async |_| ()).await;
+                    capital_of(item).await
+                })
+                .run()
+                .await
+                .unwrap();
+            traces.push(result.items()[0].trace_id().to_owned());
+        }
+
+        let spans = exported_spans(&stub);
+        let version_of =
+            |trace: &str, name: &str| attribute(span_in(&spans, trace, name), "langfuse.experiment.item.version");
+        assert_eq!(version_of(&traces[0], RUN), Some("2026-01-21T14:35:42.125Z"));
+        assert_eq!(version_of(&traces[0], TASK), Some("2026-01-21T14:35:42.125Z"));
+        assert_eq!(version_of(&traces[0], "answer"), None);
+        assert_eq!(version_of(&traces[1], RUN), None);
+        assert_eq!(version_of(&traces[1], TASK), None);
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn dataset_item_metadata_and_expected_output_are_recorded() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let items = json!([dataset_item(
+            "item-1",
+            json!({"country": "France"}),
+            json!({"capital": "Paris"}),
+            json!({"region": "europe"}),
+        )]);
+        let _langfuse_api = answer_dataset(PROJECT_ID, items);
+        let capitals = snapshot(langfuse, None).await;
+        let result = langfuse
+            .experiment("capitals")
+            .on(&capitals)
+            .task(capital_of)
+            .run()
+            .await
+            .unwrap();
+
+        let item = result.items()[0].item();
+        assert_eq!(item.input, json!({"country": "France"}));
+        assert_eq!(item.expected_output, Some(json!({"capital": "Paris"})));
+        assert_eq!(item.metadata, Some(json!({"region": "europe"})));
+        let spans = exported_spans(&stub);
+        for name in [RUN, TASK] {
+            let span = named(&spans, name);
+            assert_eq!(
+                attribute(span, "langfuse.observation.input"),
+                Some(r#"{"country":"France"}"#)
+            );
+            assert_eq!(
+                attribute(span, "langfuse.experiment.item.expected_output"),
+                Some(r#"{"capital":"Paris"}"#)
+            );
+            assert_eq!(
+                attribute(span, "langfuse.experiment.item.metadata"),
+                Some(r#"{"region":"europe"}"#)
+            );
+            assert_eq!(attribute(span, "langfuse.observation.metadata.region"), Some("europe"));
+        }
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn the_run_and_task_record_the_experiment_run_metadata() {
+    let stub = Stub::start();
+
+    in_app(exporting_to(&stub), async |_, langfuse| {
+        let items = json!([dataset_item(
+            "item-1",
+            json!({"country": "France"}),
+            json!("Paris"),
+            json!({
+                "experiment_name": "theirs",
+                "experiment_run_name": "theirs",
+                "dataset_id": "theirs",
+                "dataset_item_id": "theirs",
+                "region": "europe",
+            }),
+        )]);
+        let _langfuse_api = answer_dataset(PROJECT_ID, items);
+        let capitals = snapshot(langfuse, None).await;
+        langfuse
+            .experiment("capitals")
+            .run_name("nightly")
+            .on(&capitals)
+            .task(capital_of)
+            .run()
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let spans = exported_spans(&stub);
+    for name in [RUN, TASK] {
+        let span = named(&spans, name);
+        let metadata = |key: &str| attribute(span, &format!("langfuse.observation.metadata.{key}"));
+        assert_eq!(metadata("experiment_name"), Some("capitals"), "{name}");
+        assert_eq!(metadata("experiment_run_name"), Some("nightly"), "{name}");
+        assert_eq!(metadata("dataset_id"), Some(DATASET_ID), "{name}");
+        assert_eq!(metadata("dataset_item_id"), Some("item-1"), "{name}");
+        assert_eq!(metadata("region"), Some("europe"), "{name}");
+    }
 }
