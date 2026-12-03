@@ -11,7 +11,7 @@ use laravel::http::Method;
 use laravel::http::client::{self, HttpFake, Request};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use support::with_keys;
+use support::{in_app, with_keys};
 use tokio::sync::Notify;
 
 /// The `Authorization` header for the test keys `pk-lf-test` and `sk-lf-test`.
@@ -29,13 +29,6 @@ fn text_prompt(version: u32, template: &str, labels: &[&str]) -> Value {
         "config": {},
         "prompt": template,
     })
-}
-
-/// Runs `test` in `builder`'s application, where HTTP fakes and the cache apply.
-async fn in_app(builder: ApplicationBuilder, test: impl AsyncFnOnce(&Application, &Langfuse)) {
-    let app = builder.create();
-    let langfuse = app.resolve::<Langfuse>().await;
-    app.scope(async || test(&app, &langfuse).await).await;
 }
 
 /// Runs `test` as [`in_app`] does, on a runtime with worker threads, so a fake response can hold

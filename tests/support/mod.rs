@@ -2,9 +2,10 @@
 #![allow(dead_code)]
 
 pub mod host;
+pub mod openapi;
 pub mod stub;
 
-use langfuse::LangfuseServiceProvider;
+use langfuse::{Langfuse, LangfuseServiceProvider};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
@@ -53,6 +54,13 @@ pub fn configure_with(provider: LangfuseServiceProvider) -> ApplicationBuilder {
 
 pub fn with_keys() -> ApplicationBuilder {
     configure().with_envs(KEYS)
+}
+
+/// Runs `test` in `builder`'s application, where HTTP fakes and the cache apply.
+pub async fn in_app(builder: ApplicationBuilder, test: impl AsyncFnOnce(&Application, &Langfuse)) {
+    let app = builder.create();
+    let langfuse = app.resolve::<Langfuse>().await;
+    app.scope(async || test(&app, &langfuse).await).await;
 }
 
 /// A test application that sends everything to `stub`.
